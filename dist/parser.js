@@ -79,6 +79,154 @@ function positionToOffset(lines, line, character) {
     return offset;
 }
 // ─── Parse ──────────────────────────────────────────────────────────────────
+// tree-sitter-arkts 0.3 models an ArkUI component as a plain call until it has a
+// children block, and it names the struct body `struct_body`. The rest of this
+// server was written against the older node names, so the wrapped tree is adapted
+// back: `component_statement` / `style_statement` / `class_body`.
+function adaptTree(root, source) {
+    const buildComponent = (node, ui) => {
+        node.type = "component_statement";
+        const children = [];
+        let pendingName = null;
+        for (const child of node.children) {
+            if (child.type === "property_identifier") {
+                pendingName = child;
+                continue;
+            }
+            if (pendingName && child.type === "arguments") {
+                children.push(makeStyleStatement(pendingName, child, source, node));
+                pendingName = null;
+                continue;
+            }
+            if (child.type === "arkui_children") {
+                child.type = "statement_block";
+                adaptChildren(child, ui, source);
+                children.push(child);
+                continue;
+            }
+            adaptNode(child, ui, source);
+            children.push(child);
+        }
+        node.children = children;
+        for (const child of children) {
+            child.parent = node;
+        }
+        return node;
+    };
+    const adaptNode = (node, ui, source) => {
+        if (node.type === "struct_body") {
+            node.type = "class_body";
+        }
+        if (node.type === "arkui_children") {
+            node.type = "statement_block";
+        }
+        adaptChildren(node, ui, source);
+        if (node.type === "class_body") {
+            hoistMemberDecorators(node);
+        }
+        return node;
+    };
+    const adaptChildren = (node, ui, source) => {
+        const childUi = ui || isUiContainer(node);
+        const next = [];
+        for (const child of node.children) {
+            const replacement = adaptChild(child, childUi, source);
+            if (replacement) {
+                next.push(replacement);
+            }
+        }
+        node.children = next;
+        for (const child of next) {
+            child.parent = node;
+        }
+    };
+    const adaptChild = (child, ui, source) => {
+        if (child.type === "expression_statement") {
+            const [first, ...rest] = child.children;
+            if (first && first.type === "arkui_component_expression") {
+                const component = buildComponent(first, true);
+                component.children.push(...rest);
+                for (const extra of rest) {
+                    extra.parent = component;
+                }
+                return component;
+            }
+            if (first && first.type === "call_expression" && ui) {
+                first.type = "component_statement";
+                first.children.push(...rest);
+                for (const extra of rest) {
+                    extra.parent = first;
+                }
+                adaptNode(first, ui, source);
+                return first;
+            }
+        }
+        return adaptNode(child, ui, source);
+    };
+    root.children = root.children.map((child) => adaptChild(child, false, source) ?? child);
+    for (const child of root.children) {
+        child.parent = root;
+    }
+}
+// 0.3 keeps a method decorator as a sibling inside the body; the older tree kept
+// it on the member, which is what the rest of the server expects.
+function hoistMemberDecorators(body) {
+    const members = [];
+    let pending = [];
+    for (const child of body.children) {
+        if (child.type === "decorator") {
+            pending.push(child);
+            continue;
+        }
+        if (pending.length > 0 && (child.type === "method_definition" || child.type === "public_field_definition")) {
+            child.children.unshift(...pending);
+            for (const decorator of pending) {
+                decorator.parent = child;
+            }
+            pending = [];
+        } else if (pending.length > 0) {
+            members.push(...pending);
+            pending = [];
+        }
+        members.push(child);
+    }
+    members.push(...pending);
+    body.children = members;
+    for (const child of members) {
+        child.parent = body;
+    }
+}
+
+function makeStyleStatement(nameNode, argumentsNode, source, parent) {
+    return {
+        type: "style_statement",
+        text: `${nameNode.text}${argumentsNode.text}`,
+        startPosition: nameNode.startPosition,
+        endPosition: argumentsNode.endPosition,
+        children: [
+            {
+                type: "identifier",
+                synthetic: true,
+                text: nameNode.text,
+                startPosition: nameNode.startPosition,
+                endPosition: nameNode.endPosition,
+                children: [],
+                parent: null,
+            },
+            argumentsNode,
+        ],
+        parent,
+    };
+}
+function isUiContainer(node) {
+    if (node.type === "component_statement" || node.type === "arkui_component_expression") {
+        return true;
+    }
+    if (node.type === "method_definition") {
+        return node.children.find((child) => child.type === "property_identifier")?.text === "build";
+    }
+    return false;
+}
 export function parseArkTS(document) {
     const source = document.getText();
     if (!source.trim()) {
@@ -93,9 +241,11 @@ export function parseArkTS(document) {
     }
     // Full re-parse (incremental path handled by parseArkTSIncremental)
     const rawTree = parser.parse(source);
+    const rootNode = wrapNode(rawTree.rootNode, source, null);
+    adaptTree(rootNode, source);
     const result = {
         rootNodeType: rawTree.rootNode.type,
-        rootNode: wrapNode(rawTree.rootNode, source, null),
+        rootNode,
         document,
     };
     parseCache.set(cacheKey, { version: document.version, contentHash: hash, tree: result, rawTree });
@@ -122,9 +272,11 @@ export function parseArkTSIncremental(document) {
     // If we have a rawTree that was edited via applyDocumentEdit, do incremental parse
     if (cached?.rawTree) {
         const rawTree = parser.parse(source, cached.rawTree);
+        const rootNode = wrapNode(rawTree.rootNode, source, null);
+        adaptTree(rootNode, source);
         const result = {
             rootNodeType: rawTree.rootNode.type,
-            rootNode: wrapNode(rawTree.rootNode, source, null),
+            rootNode,
             document,
         };
         parseCache.set(cacheKey, { version: document.version, contentHash: hash, tree: result, rawTree });
@@ -133,10 +285,11 @@ export function parseArkTSIncremental(document) {
     // Fallback to full parse
     return parseArkTS(document);
 }
-export function findNodesByType(tree, type) {
+export function findNodesByType(tree, ...types) {
+    const wanted = new Set(types);
     const matches = [];
     walk(tree.rootNode, (node) => {
-        if (node.type === type) {
+        if (wanted.has(node.type)) {
             matches.push(node);
         }
     });
@@ -865,9 +1018,21 @@ function findNodes(node, predicate) {
     });
     return matches;
 }
-function getDecoratorName(node) {
+export function getDecoratorName(node) {
     const identifier = node.children.find((child) => child.type === "identifier");
-    return identifier?.text ?? null;
+    if (identifier) {
+        return identifier.text;
+    }
+    // `@Entry()` / `@Entry(storage)` wrap the name in a call expression.
+    const call = node.children.find((child) => child.type === "call_expression");
+    const callee = call?.children[0];
+    if (callee?.type === "identifier") {
+        return callee.text;
+    }
+    if (callee?.type === "member_expression") {
+        return callee.children[callee.children.length - 1]?.text ?? null;
+    }
+    return null;
 }
 function findChildText(node, childType) {
     return node.children.find((child) => child.type === childType)?.text ?? null;

@@ -7,17 +7,62 @@ import { findExportedSymbol, resolveOhpmFile } from "./harmony-project.js";
 const DEFAULT_SDK_ROOT = "/Applications/DevEco-Studio.app/Contents/sdk/default";
 const EXTENSIONS = [".d.ts", ".d.ets", ".ts", ".ets"];
 
+function hasEts(dir) {
+    return existsSync(join(dir, "openharmony/ets")) || existsSync(join(dir, "hms/ets"));
+}
+
+// The configured/default path may be the SDK itself, or a `sdk` directory that
+// contains `default/` or version-numbered directories.
+export function normalizeSdkRoot(candidate) {
+    if (!candidate || !existsSync(candidate)) {
+        return null;
+    }
+    if (hasEts(candidate)) {
+        return candidate;
+    }
+    if (hasEts(join(candidate, "default"))) {
+        return join(candidate, "default");
+    }
+    try {
+        const versions = readdirSync(candidate, { withFileTypes: true })
+            .filter((entry) => entry.isDirectory())
+            .map((entry) => entry.name)
+            .filter((name) => hasEts(join(candidate, name)))
+            .sort((left, right) => left.localeCompare(right, undefined, { numeric: true }));
+        if (versions.length > 0) {
+            return join(candidate, versions[versions.length - 1]);
+        }
+    } catch {
+        return null;
+    }
+    return null;
+}
+
+function defaultSdkRoots() {
+    const roots = [];
+    if (process.platform === "win32") {
+        for (const base of [process.env.ProgramFiles, process.env["ProgramFiles(x86)"], process.env.LOCALAPPDATA]) {
+            if (base) {
+                roots.push(join(base, "Huawei/DevEco Studio/sdk/default"));
+                roots.push(join(base, "Huawei/DevEco Studio/sdk"));
+            }
+        }
+        roots.push(join(homedir(), "AppData/Local/Huawei/DevEco Studio/sdk/default"));
+    } else if (process.platform === "darwin") {
+        roots.push(DEFAULT_SDK_ROOT);
+        roots.push(join(homedir(), "Library/OpenHarmony/Sdk"));
+    }
+    roots.push(join(homedir(), "OpenHarmony/Sdk"));
+    return roots;
+}
+
 function sdkRoot() {
     const configured = process.env.OHOS_SDK_ROOT?.trim();
-    const candidates = [
-        configured,
-        DEFAULT_SDK_ROOT,
-        join(homedir(), "OpenHarmony/Sdk"),
-        join(homedir(), "Library/OpenHarmony/Sdk"),
-    ].filter((candidate) => Boolean(candidate));
+    const candidates = [configured, ...defaultSdkRoots()].filter((candidate) => Boolean(candidate));
     for (const candidate of candidates) {
-        if (existsSync(candidate)) {
-            return candidate;
+        const normalized = normalizeSdkRoot(candidate);
+        if (normalized) {
+            return normalized;
         }
     }
     return candidates[0] ?? "";
@@ -1514,6 +1559,72 @@ let sdkModuleCache = null;
 export function isSdkComponentName(name) {
     const hit = globalDeclarationIndex().get(name);
     return hit?.kind === "const" || hit?.kind === "function";
+}
+
+const enumMemberCache = new Map();
+/**
+ * Member names of an SDK declared enum, e.g. FontWeight or TextOverflow.
+ * Returns null when the name is not an SDK enum.
+ */
+export function sdkEnumMembers(name) {
+    if (enumMemberCache.has(name)) {
+        return enumMemberCache.get(name);
+    }
+    const hit = globalDeclarationIndex().get(name);
+    if (!hit || hit.kind !== "enum") {
+        enumMemberCache.set(name, null);
+        return null;
+    }
+    let members = null;
+    try {
+        const text = readFileSync(hit.file, "utf8");
+        const declaration = new RegExp(`\\benum\\s+${name}\\b[^{]*\\{`, "u").exec(text);
+        const open = declaration ? declaration.index + declaration[0].length - 1 : -1;
+        if (open >= 0) {
+            let depth = 0;
+            let end = open;
+            for (; end < text.length; end += 1) {
+                if (text[end] === "{") {
+                    depth += 1;
+                } else if (text[end] === "}") {
+                    depth -= 1;
+                    if (depth === 0) {
+                        end += 1;
+                        break;
+                    }
+                }
+            }
+            const body = text.slice(open + 1, end - 1)
+                .replace(/\/\*[\s\S]*?\*\//gu, " ")
+                .replace(/\/\/[^\n]*/gu, " ");
+            members = new Set();
+            for (const match of body.matchAll(/^\s*([A-Za-z_$][\w$]*)\s*(?:=|,|$)/gmu)) {
+                members.add(match[1]);
+            }
+        }
+    } catch {
+        members = null;
+    }
+    enumMemberCache.set(name, members);
+    return members;
+}
+
+export function listSdkComponentFiles() {
+    const dir = sdkComponentDir();
+    if (!dir) {
+        return [];
+    }
+    return readdirSync(dir).filter((name) => name.endsWith(".d.ts")).map((name) => join(dir, name));
+}
+
+export function sdkApiDir() {
+    const dir = join(sdkRoot(), "openharmony/ets/api");
+    return existsSync(dir) ? dir : null;
+}
+
+export function sdkComponentDir() {
+    const dir = join(sdkRoot(), "openharmony/ets/component");
+    return existsSync(dir) ? dir : null;
 }
 
 export function isSdkValueName(name) {

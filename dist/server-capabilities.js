@@ -18,7 +18,9 @@ export function buildServerCapabilities() {
         foldingRangeProvider: true,
         selectionRangeProvider: true,
         inlayHintProvider: true,
-        codeActionProvider: true,
+        codeActionProvider: {
+            codeActionKinds: ["quickfix", "source.organizeImports"],
+        },
         codeLensProvider: {},
         semanticTokensProvider: {
             legend: semanticTokenLegend,
@@ -31,6 +33,8 @@ export function buildServerCapabilities() {
         signatureHelpProvider: {
             triggerCharacters: ["(", ","],
         },
+        documentFormattingProvider: true,
+        documentRangeFormattingProvider: true,
         callHierarchyProvider: true,
         typeHierarchyProvider: true,
     };

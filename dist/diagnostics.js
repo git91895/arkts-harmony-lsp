@@ -22,23 +22,6 @@ export function collectDiagnostics(textDocument, settings, projectDocuments) {
     }
     const tree = parseArkTS(textDocument);
     if (tree) {
-        for (const node of findNodesByType(tree, "predefined_type")) {
-            if (diagnostics.length >= settings.maxNumberOfProblems) {
-                break;
-            }
-            if (node.text !== "any" || node.parent?.type !== "type_annotation") {
-                continue;
-            }
-            diagnostics.push({
-                severity: DiagnosticSeverity.Warning,
-                range: {
-                    start: node.startPosition,
-                    end: node.endPosition,
-                },
-                message: "Avoid `any` where possible. Prefer a concrete ArkTS-friendly type.",
-                source: "arkts-lsp",
-            });
-        }
         // Validate @Watch callback references
         validateWatchCallbacks(tree, diagnostics, settings.maxNumberOfProblems);
         // Validate V2 @Monitor callbacks and observed fields

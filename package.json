@@ -1,6 +1,6 @@
 {
   "name": "arkts-harmony-lsp",
-  "version": "0.2.5",
+  "version": "0.3.0",
   "description": "ArkTS language server with HarmonyOS SDK and ohpm resolution",
   "license": "MIT",
   "repository": {
@@ -22,7 +22,10 @@
   ],
   "scripts": {
     "start": "node dist/index.js",
-    "smoke": "node scripts/smoke.mjs"
+    "smoke": "node scripts/smoke.mjs",
+    "test": "node scripts/format-check.mjs && node scripts/diagnostics-check.mjs && node scripts/type-check.mjs && node scripts/resource-check.mjs && node scripts/route-check.mjs && node scripts/unused-check.mjs && node scripts/config-check.mjs && node scripts/apiversion-check.mjs && node scripts/component-args-check.mjs && node scripts/attribute-check.mjs && node scripts/completion-check.mjs && node scripts/code-actions-check.mjs && node scripts/hover-check.mjs && node scripts/definition-check.mjs && node scripts/project-check.mjs && node scripts/perf-check.mjs && node scripts/sdk-root-check.mjs && node scripts/page-diagnostics.mjs",
+    "test:codelinter": "node scripts/codelinter-check.mjs",
+    "test:compiler": "node scripts/compiler-check.mjs"
   },
   "keywords": [
     "arkts",

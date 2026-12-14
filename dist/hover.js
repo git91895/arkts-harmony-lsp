@@ -6,6 +6,7 @@ import { lookupImportedComponent, resolveImportedComponents } from "./component-
 import { lookupImportedBuilder, resolveImportedBuilders } from "./builder-resolver.js";
 import { getComponentProps } from "./component-props.js";
 import { buildTypeHover } from "./type-hover.js";
+import { buildDeclaredTypeHover } from "./typed-hover.js";
 export function buildHover(document, position) {
     // Check decorator-specific hovers first (precise position matching on decorator nodes)
     const monitorHover = buildMonitorDecoratorHover(document, position);
@@ -60,6 +61,10 @@ export function buildHover(document, position) {
     const typeHover = buildTypeHover(document, position);
     if (typeHover) {
         return typeHover;
+    }
+    const declaredHover = buildDeclaredTypeHover(document, position);
+    if (declaredHover) {
+        return declaredHover;
     }
     const symbol = collectDocumentSymbols(document).find((candidate) => candidate.name === getWordAtPosition(document, position));
     if (symbol) {
@@ -119,6 +124,10 @@ export function buildLinkedHover(documents, document, position, resolveImportTar
                 },
             };
         }
+    }
+    const declaredHover = buildDeclaredTypeHover(document, position, documents, resolveImportTarget);
+    if (declaredHover) {
+        return declaredHover;
     }
     const linkedTarget = resolveLinkedReferenceTarget(documents, document, position, resolveImportTarget);
     const exportedSymbol = linkedTarget

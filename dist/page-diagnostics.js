@@ -12,7 +12,13 @@ export function collectPageDiagnostics(document) {
     const text = document.getText();
     const knownComponents = componentNames(tree, text);
     const scope = localNames(text);
+    for (const name of parameterNames(tree)) {
+        scope.add(name);
+    }
     for (const node of findNodesByType(tree, "ERROR")) {
+        if (insideError(node)) {
+            continue;
+        }
         pushSyntax(diagnostics, node);
         if (diagnostics.length >= MAX_PAGE_DIAGNOSTICS) {
             return diagnostics;
@@ -37,7 +43,7 @@ export function collectPageDiagnostics(document) {
         if (!component || !nameNode) {
             continue;
         }
-        if (!isKnownComponentAttribute(component, nameNode.text)) {
+        if (!isGestureComponent(component) && !isKnownComponentAttribute(component, nameNode.text)) {
             push(diagnostics, nameNode, `${component} 没有属性 ${nameNode.text}。`);
             continue;
         }
@@ -48,7 +54,7 @@ export function collectPageDiagnostics(document) {
         if (!component) {
             continue;
         }
-        if (!isKnownComponentAttribute(component, node.text)) {
+        if (!isGestureComponent(component) && !isKnownComponentAttribute(component, node.text)) {
             push(diagnostics, node, `${component} 没有属性 ${node.text}。`);
             continue;
         }
@@ -142,6 +148,27 @@ function argumentsOfAttribute(node) {
     return owner.children.find((child) => child.type === "arguments") ?? null;
 }
 
+function parameterNames(tree) {
+    const names = new Set();
+    for (const node of findNodesByType(tree, "required_parameter")) {
+        const name = node.children.find((child) => child.type === "identifier");
+        if (name) {
+            names.add(name.text);
+        }
+    }
+    for (const node of findNodesByType(tree, "optional_parameter")) {
+        const name = node.children.find((child) => child.type === "identifier");
+        if (name) {
+            names.add(name.text);
+        }
+    }
+    return names;
+}
+
+function isGestureComponent(name) {
+    return /Gesture$/u.test(name);
+}
+
 function shortType(typeText) {
     return typeText.replace(/import\([^)]*\)\./gu, "").replace(/\s+/gu, " ").trim();
 }
@@ -192,6 +219,14 @@ function checkLiteral(diagnostics, label, typeText, node, scope) {
         checkLiteral(diagnostics, label, typeText, inner, scope);
         return;
     }
+    if (node.type === "call_expression" && node.children[0]?.type === "identifier"
+        && (node.children[0].text === "$r" || node.children[0].text === "$rawfile")) {
+        const allowed = typeText.split("|").map((part) => part.trim());
+        if (!allowed.includes("Resource") && !allowed.includes("ResourceStr")) {
+            push(diagnostics, node, `${label} 需要 ${shortType(typeText)}，不能写 Resource。`);
+        }
+        return;
+    }
     if (node.type === "member_expression" || node.type === "call_expression" || node.type === "subscript_expression") {
         return;
     }
@@ -226,6 +261,17 @@ function literalKind(node) {
         return "boolean";
     }
     return null;
+}
+
+function insideError(node) {
+    let current = node.parent;
+    while (current) {
+        if (current.type === "ERROR") {
+            return true;
+        }
+        current = current.parent;
+    }
+    return false;
 }
 
 function pushSyntax(diagnostics, node) {
