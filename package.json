@@ -1,6 +1,6 @@
 {
   "name": "arkts-harmony-lsp",
-  "version": "0.2.4",
+  "version": "0.2.5",
   "description": "ArkTS language server with HarmonyOS SDK and ohpm resolution",
   "license": "MIT",
   "repository": {
