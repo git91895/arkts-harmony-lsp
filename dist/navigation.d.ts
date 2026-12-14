@@ -1,0 +1,12 @@
+import { DocumentHighlight, DocumentLink, Location, Position, WorkspaceEdit } from "vscode-languageserver/node.js";
+import { TextDocument } from "vscode-languageserver-textdocument";
+import { DefinitionContext, LinkedReferenceTarget } from "./types.js";
+export declare function findDefinitions({ document, symbols, documents }: DefinitionContext, position: Position): Location[];
+export declare function findReferences(documents: TextDocument[], document: TextDocument, position: Position): Location[];
+export declare function findReferencesWithOptions(documents: TextDocument[], document: TextDocument, position: Position, includeDeclaration: boolean): Location[];
+export declare function findLinkedReferences(documents: TextDocument[], document: TextDocument, position: Position, includeDeclaration: boolean, resolveImportTarget: (documentUri: string, specifier: string) => TextDocument | null): Location[];
+export declare function findDocumentHighlights(document: TextDocument, position: Position): DocumentHighlight[];
+export declare function collectRelativeImportDocumentLinks(document: TextDocument, resolveImportTarget: (specifier: string) => TextDocument | null): DocumentLink[];
+export declare function buildRenameEdit(documents: TextDocument[], document: TextDocument, position: Position, newName: string): WorkspaceEdit | null;
+export declare function buildLinkedRenameEdit(documents: TextDocument[], document: TextDocument, position: Position, newName: string, resolveImportTarget: (documentUri: string, specifier: string) => TextDocument | null): WorkspaceEdit | null;
+export declare function resolveLinkedReferenceTarget(documents: TextDocument[], document: TextDocument, position: Position, resolveImportTarget: (documentUri: string, specifier: string) => TextDocument | null): LinkedReferenceTarget | null;

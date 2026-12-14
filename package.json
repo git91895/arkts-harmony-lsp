@@ -1,0 +1,42 @@
+{
+  "name": "arkts-harmony-lsp",
+  "version": "0.2.4",
+  "description": "ArkTS language server with HarmonyOS SDK and ohpm resolution",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/git91895/arkts-harmony-lsp.git"
+  },
+  "homepage": "https://github.com/git91895/arkts-harmony-lsp",
+  "type": "module",
+  "main": "dist/index.js",
+  "bin": {
+    "arkts-lsp": "bin/cli.js"
+  },
+  "files": [
+    "dist",
+    "bin",
+    "vendor/tree-sitter-arkts",
+    "LICENSE",
+    "README.md"
+  ],
+  "scripts": {
+    "start": "node dist/index.js",
+    "smoke": "node scripts/smoke.mjs"
+  },
+  "keywords": [
+    "arkts",
+    "lsp",
+    "language-server",
+    "harmonyos"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "tree-sitter": "^0.25.0",
+    "tree-sitter-arkts": "file:vendor/tree-sitter-arkts",
+    "vscode-languageserver": "^9.0.1",
+    "vscode-languageserver-textdocument": "^1.0.12"
+  }
+}

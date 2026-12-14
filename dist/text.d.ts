@@ -1,0 +1,21 @@
+import { Location, Position } from "vscode-languageserver/node.js";
+import { TextDocument } from "vscode-languageserver-textdocument";
+import { CallContext, EnclosingTypeContext, ImportBinding, ImportContext, MemberAccessContext, NamedImportContext } from "./types.js";
+export declare function collectImportBindings(document: TextDocument): ImportBinding[];
+export declare function getWordAtPosition(document: TextDocument, position: Position): string | null;
+export declare function getImportBindingAtPosition(document: TextDocument, position: Position): ImportBinding | null;
+export declare function getImportContextAtPosition(document: TextDocument, position: Position): ImportContext | null;
+export declare function collectImportContexts(document: TextDocument): ImportContext[];
+export declare function getNamedImportContextAtPosition(document: TextDocument, position: Position): NamedImportContext | null;
+export declare function getMemberAccessContextAtPosition(document: TextDocument, position: Position): MemberAccessContext | null;
+export declare function getEnclosingTypeContextAtPosition(document: TextDocument, position: Position): EnclosingTypeContext | null;
+export declare function matchArktsTypeDeclaration(line: string): EnclosingTypeContext | null;
+export declare function getCallContextAtPosition(document: TextDocument, position: Position): CallContext | null;
+export declare function collectWordLocations(document: TextDocument, word: string): Location[];
+export declare function locationKey(location: Location): string;
+export declare function isPositionWithinRange(position: Position, range: {
+    start: Position;
+    end: Position;
+}): boolean;
+export declare function escapeRegExp(value: string): string;
+export declare function escapeMarkdown(value: string): string;
