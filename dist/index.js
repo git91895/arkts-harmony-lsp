@@ -1,20 +1,21 @@
 #!/usr/bin/env node
 import { createConnection, DidChangeConfigurationNotification, DidChangeWatchedFilesNotification, ProposedFeatures, } from "vscode-languageserver/node.js";
+import { existsSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { TextDocument } from "vscode-languageserver-textdocument";
 import { TextDocuments } from "vscode-languageserver";
 import { buildCodeLenses, buildFoldingRanges, buildImportCompletionItems, buildClassMemberCompletionItems, buildLinkedRenameEdit, buildLinkedHover, buildNamedImportCompletionItems, buildInlayHints, buildSignatureHelp, buildSelectionRangeResponse, buildCompletionItems, buildChainedCallCompletionItems, buildCodeActions, buildRenameEdit, buildSemanticTokens, collectDiagnostics, collectDocumentSymbols, collectHierarchicalDocumentSymbols, collectRelativeImportDocumentLinks, collectExportedSymbolLocations, collectWorkspaceSymbols, findDefinitions, findDocumentHighlights, findLinkedReferences, findReferencesWithOptions, getImportBindingAtPosition, getImportContextAtPosition, getEnclosingTypeContextAtPosition, getMemberAccessContextAtPosition, getNamedImportContextAtPosition, prepareCallHierarchy, incomingCalls, outgoingCalls, prepareTypeHierarchy, supertypes, subtypes, } from "./core.js";
-import { buildProjectContext, collectWorkspaceProjectContexts, listRelativeModuleSpecifiers, loadDocumentFromUri, resolveRelativeModule, } from "./project.js";
+import { buildProjectContext, collectWorkspaceProjectContexts, listRelativeModuleSpecifiers, loadDocumentFromUri, openCompilerDependents, resolveRelativeModule, invalidateProjectContextCache, } from "./project.js";
 import { sdkDefinitionForDocument, componentAttributeCompletions, sdkHoverForDocument, componentSignatureHelp, listSdkModuleSpecifiers, clearSdkCaches, resolveSdkFile, } from "./sdk-resolver.js";
 import { importSpecifierPrefix, listExportNames, listOhpmSpecifiers, resolveOhpmFile, unresolvedImportDiagnostics, } from "./harmony-project.js";
 import { qualifiedCompletions, qualifiedDefinition, refineSdkLocation, sdkCallSignature, snippetForLocation, } from "./sdk-symbols.js";
 import { collectPageDiagnostics } from "./page-diagnostics.js";
 import { collectArkTSDiagnostics, collectArkUIStructureDiagnostics } from "./arkts-diagnostics.js";
 import { collectTypeDiagnostics } from "./type-diagnostics.js";
-import { compilerAvailable, setCompilerDocuments } from "./arkts-compiler.js";
+import { compilerAvailable, setCompilerDocuments, usingBundledCompiler } from "./arkts-compiler.js";
 import { requestCompilerDiagnostics, stopCompilerWorker } from "./compiler-client.js";
-import { collectResourceDiagnostics } from "./resource-diagnostics.js";
-import { codeLinterAvailable, collectCodeLinterDiagnostics } from "./code-linter.js";
+import { collectResourceDiagnostics, findResourceDefinition } from "./resource-diagnostics.js";
+import { codeLinterAvailable, collectCodeLinterDiagnostics, clearCodeLinterCache } from "./code-linter.js";
 import { collectPageRouteDiagnostics } from "./page-route-diagnostics.js";
 import { collectUnusedImportDiagnostics } from "./unused-diagnostics.js";
 import { collectProjectConfigDiagnostics } from "./project-config-diagnostics.js";
@@ -26,7 +27,8 @@ import { findLocalDeclaration } from "./local-definition.js";
 import { buildServerCapabilities } from "./server-capabilities.js";
 import { formatArkTS, formatArkTSRange } from "./format.js";
 import { indexWorkspace, indexDocument, removeDocumentFromIndex } from "./workspace-indexer.js";
-const defaultSettings = { maxNumberOfProblems: 100, formatWidth: 120, formatForceBraces: true, compilerDiagnostics: true, codeLinter: true, projectProgram: true, projectDiagnostics: true, projectDiagnosticsLimit: 400 };
+import { clearParseCache } from "./parser.js";
+const defaultSettings = { maxNumberOfProblems: 100, formatWidth: 120, formatForceBraces: true, compilerDiagnostics: true, codeLinter: true, projectProgram: true, projectDiagnostics: true, projectDiagnosticsLimit: 400, compilerIgnoredCodes: [1219, 2307, 2348, 2688, 2693, 2792], compilerReportImplicitAny: false };
 const globalSettings = { ...defaultSettings };
 const connection = createConnection(ProposedFeatures.all, process.stdin, process.stdout);
 const documents = new TextDocuments(TextDocument);
@@ -63,13 +65,69 @@ connection.onInitialized(() => {
             watchers: [
                 { globPattern: "**/*.{ets,ts}" },
                 { globPattern: "**/oh-package.json5" },
+                { globPattern: "**/build-profile.json5" },
+                { globPattern: "**/code-linter.json5" },
             ],
         });
     }
 });
-connection.onDidChangeWatchedFiles(() => {
+connection.onDidChangeWatchedFiles((params) => {
     clearSdkCaches();
+    clearCodeLinterCache();
+    invalidateProjectContextCache();
     indexWorkspace(documents.all());
+    const changes = params?.changes ?? [];
+    const projectConfigChanged = changes.some((change) =>
+        /(?:^|\/)(?:build-profile|oh-package)\.json5$/u.test(change.uri));
+    const sourceChanges = changes.filter((change) => /\.(ets|ts)$/u.test(change.uri));
+    if (projectConfigChanged) {
+        // Keep the previous compiler diagnostics until the new run finishes.
+        // Clearing first blanks every open file while the worker is still busy.
+        documents.all().forEach((document) => {
+            scheduleCompilerRun(document, 300);
+        });
+    } else if (sourceChanges.length > 0) {
+        const externalSourceChange = sourceChanges.some((change) => !documents.get(change.uri));
+        if (externalSourceChange) {
+            // A file outside the editor can affect open documents that import it.
+            documents.all().forEach((document) => {
+                scheduleCompilerRun(document, 300);
+            });
+        } else {
+            // A save of an open file only needs that file and its open dependents;
+            // recompiling every open document here caused a visible blanking of
+            // all diagnostics on every save.
+            const affected = new Set(sourceChanges.map((change) => change.uri));
+            for (const uri of openCompilerDependents(documents.all(), affected)) {
+                affected.add(uri);
+            }
+            documents.all().forEach((document) => {
+                if (affected.has(document.uri)) {
+                    scheduleCompilerRun(document, 300);
+                }
+            });
+        }
+    }
+    const linterConfigChanged = changes.some((change) => /(?:^|\/)code-linter\.json5$/u.test(change.uri));
+    if (linterConfigChanged) {
+        codelinterResults.clear();
+        documents.all().forEach((document) => {
+            if (documentMatchesDisk(document)) {
+                scheduleCodeLinterRun(document, 300);
+            }
+        });
+    } else {
+        for (const change of changes) {
+            const document = documents.get(change.uri);
+            if (!document) {
+                continue;
+            }
+            codelinterResults.delete(change.uri);
+            if (documentMatchesDisk(document)) {
+                scheduleCodeLinterRun(document, 300);
+            }
+        }
+    }
     documents.all().forEach((document) => {
         void validateTextDocument(document);
     });
@@ -80,7 +138,24 @@ documents.onDidOpen(({ document }) => {
     scheduleCodeLinterRun(document, 1500);
 });
 connection.onDidChangeConfiguration((change) => {
+    const before = settingsSnapshot();
     applySettings(change?.settings);
+    if (compilerSettingsChanged(before)) {
+        cancelAllCompilerRuns();
+        compilerResults.clear();
+        documents.all().forEach((document) => {
+            scheduleCompilerRun(document, 0);
+        });
+    }
+    if (codeLinterSettingsChanged(before)) {
+        cancelAllCodeLinterRuns();
+        codelinterResults.clear();
+        documents.all().forEach((document) => {
+            if (documentMatchesDisk(document)) {
+                scheduleCodeLinterRun(document, 0);
+            }
+        });
+    }
     documents.all().forEach((document) => {
         void validateTextDocument(document);
     });
@@ -88,6 +163,8 @@ connection.onDidChangeConfiguration((change) => {
 documents.onDidClose((event) => {
     connection.sendDiagnostics({ uri: event.document.uri, diagnostics: [] });
     removeDocumentFromIndex(event.document.uri);
+    invalidateProjectContextCache();
+    clearParseCache(event.document.uri);
     cancelCompilerRun(event.document.uri);
     compilerResults.delete(event.document.uri);
     cancelCodeLinterRun(event.document.uri);
@@ -143,6 +220,10 @@ connection.onDefinition(({ textDocument, position }) => {
     const document = loadDocumentFromUri(textDocument.uri, documents.all());
     if (!document) {
         return [];
+    }
+    const resourceDefinitions = findResourceDefinition(document, position);
+    if (resourceDefinitions) {
+        return resourceDefinitions;
     }
     const project = buildProjectContext(textDocument.uri, documents.all());
     const fromFile = textDocument.uri.startsWith("file://") ? fileURLToPath(textDocument.uri) : null;
@@ -448,18 +529,25 @@ async function validateTextDocument(textDocument) {
     };
     diagnostics.push(...safe("core diagnostics", () => collectDiagnostics(textDocument, settings, documents.all())));
     const fromFile = textDocument.uri.startsWith("file://") ? fileURLToPath(textDocument.uri) : null;
+    const compilerUsable = compilerEnabled() && Boolean(fromFile) && /\.(ets|ts)$/u.test(fromFile)
+        && textDocument.getText().length <= 400_000 && existsSync(fromFile);
     diagnostics.push(...safe("unresolved imports", () => unresolvedImportDiagnostics(textDocument.getText(), (specifier) => Boolean(resolveSdkFile(specifier) || (fromFile && resolveOhpmFile(fromFile, specifier))))));
     diagnostics.push(...safe("page diagnostics", () => collectPageDiagnostics(textDocument)
-        .filter((item) => !compilerEnabled() || !item.message.startsWith("语法错误"))
+        .filter((item) => !compilerUsable || !item.message.startsWith("语法错误"))
         .map(({ severity, source, message, range }) => ({ severity, source, message, range }))));
     // The DevEco compiler reports the same arkts-* rules and the type errors with
     // the official wording, so the hand written approximations step aside when it
     // is available.
-    if (compilerEnabled()) {
+    if (compilerUsable) {
         // The compiler covers the arkts-* rules and the type errors; the ArkUI
         // structural checks (build(), @Entry pairing, @Styles placement, ...) are
         // IDE inspections and have to keep running here.
         diagnostics.push(...safe("ArkUI structure", () => collectArkUIStructureDiagnostics(textDocument, settings.maxNumberOfProblems)));
+        if (usingBundledCompiler()) {
+            // The bundled official compiler has no SDK declarations, so the
+            // project-local type model still fills in unknown-member errors.
+            diagnostics.push(...safe("built-in type checks", () => collectTypeDiagnostics(textDocument, settings.maxNumberOfProblems)));
+        }
     } else {
         diagnostics.push(...safe("built-in ArkTS rules", () => collectArkTSDiagnostics(textDocument, settings.maxNumberOfProblems)));
         diagnostics.push(...safe("built-in type checks", () => collectTypeDiagnostics(textDocument, settings.maxNumberOfProblems)));
@@ -475,7 +563,7 @@ async function validateTextDocument(textDocument) {
         diagnostics.push(...linted.diagnostics);
     }
     const compiled = compilerResults.get(textDocument.uri);
-    if (compilerEnabled() && compiled && compiled.version === textDocument.version) {
+    if (compilerUsable && compiled && compiled.version === textDocument.version) {
         diagnostics.push(...compiled.diagnostics);
     }
     connection.sendDiagnostics({ uri: textDocument.uri, diagnostics });
@@ -484,6 +572,51 @@ const compilerResults = new Map();
 const compilerTimers = new Map();
 const codelinterResults = new Map();
 const codelinterTimers = new Map();
+function cancelAllCompilerRuns() {
+    for (const timer of compilerTimers.values()) {
+        clearTimeout(timer);
+    }
+    compilerTimers.clear();
+}
+function cancelAllCodeLinterRuns() {
+    for (const timer of codelinterTimers.values()) {
+        clearTimeout(timer);
+    }
+    codelinterTimers.clear();
+}
+function documentMatchesDisk(document) {
+    if (!document.uri.startsWith("file://")) {
+        return false;
+    }
+    try {
+        return readFileSync(fileURLToPath(document.uri), "utf8") === document.getText();
+    } catch {
+        return false;
+    }
+}
+function settingsSnapshot() {
+    return {
+        compilerDiagnostics: globalSettings.compilerDiagnostics,
+        projectProgram: globalSettings.projectProgram,
+        compilerIgnoredCodes: (globalSettings.compilerIgnoredCodes ?? []).join(","),
+        compilerReportImplicitAny: globalSettings.compilerReportImplicitAny,
+        codeLinter: globalSettings.codeLinter,
+        maxNumberOfProblems: globalSettings.maxNumberOfProblems,
+    };
+}
+function compilerSettingsChanged(before) {
+    const after = settingsSnapshot();
+    return before.compilerDiagnostics !== after.compilerDiagnostics
+        || before.projectProgram !== after.projectProgram
+        || before.compilerIgnoredCodes !== after.compilerIgnoredCodes
+        || before.compilerReportImplicitAny !== after.compilerReportImplicitAny
+        || before.maxNumberOfProblems !== after.maxNumberOfProblems;
+}
+function codeLinterSettingsChanged(before) {
+    const after = settingsSnapshot();
+    return before.codeLinter !== after.codeLinter
+        || before.maxNumberOfProblems !== after.maxNumberOfProblems;
+}
 function compilerEnabled() {
     return globalSettings.compilerDiagnostics !== false && compilerAvailable();
 }
@@ -495,23 +628,40 @@ function cancelCompilerRun(uri) {
     }
 }
 function scheduleCompilerRun(document, delay = 700) {
+    cancelCompilerRun(document.uri);
     if (!compilerEnabled()) {
         return;
     }
-    cancelCompilerRun(document.uri);
     const timer = setTimeout(() => {
         compilerTimers.delete(document.uri);
         const openDocuments = documents.all().map((item) => ({ uri: item.uri, text: item.getText() }));
+        let failed = false;
         void requestCompilerDiagnostics(document, {
             maxProblems: globalSettings.maxNumberOfProblems,
             projectProgram: globalSettings.projectProgram !== false,
+            ignoredCodes: globalSettings.compilerIgnoredCodes,
+            reportImplicitAny: globalSettings.compilerReportImplicitAny === true,
+            onFailure: () => {
+                failed = true;
+            },
             openDocuments,
         }).then((diagnostics) => {
-            compilerResults.set(document.uri, { version: document.version, diagnostics });
-            const latest = documents.get(document.uri);
-            if (latest) {
-                void validateTextDocument(latest);
+            if (failed) {
+                // Keep the previous result instead of replacing it with an empty
+                // list; the worker has already been recycled for queued requests.
+                return;
             }
+            const latest = documents.get(document.uri);
+            if (!latest || latest !== document || latest.version !== document.version) {
+                // The document changed or closed while the compiler was running.
+                return;
+            }
+            const previous = compilerResults.get(document.uri);
+            if (previous && previous.version > document.version) {
+                return;
+            }
+            compilerResults.set(document.uri, { version: document.version, diagnostics });
+            void validateTextDocument(latest);
         });
     }, delay);
     compilerTimers.set(document.uri, timer);
@@ -528,19 +678,24 @@ function cancelCodeLinterRun(uri) {
     }
 }
 function scheduleCodeLinterRun(document, delay = 2500) {
-    if (!codeLinterEnabled() || !document.uri.startsWith("file://") || !/\.ets$/u.test(document.uri)) {
+    cancelCodeLinterRun(document.uri);
+    if (!codeLinterEnabled() || !document.uri.startsWith("file://") || !/\.(ets|ts)$/u.test(document.uri)) {
         return;
     }
-    cancelCodeLinterRun(document.uri);
     const timer = setTimeout(() => {
         codelinterTimers.delete(document.uri);
         void collectCodeLinterDiagnostics(document, { maxProblems: globalSettings.maxNumberOfProblems })
             .then((diagnostics) => {
-                codelinterResults.set(document.uri, { version: document.version, diagnostics });
                 const latest = documents.get(document.uri);
-                if (latest) {
-                    void validateTextDocument(latest);
+                if (!latest || latest !== document || latest.version !== document.version) {
+                    return;
                 }
+                const previous = codelinterResults.get(document.uri);
+                if (previous && previous.version > document.version) {
+                    return;
+                }
+                codelinterResults.set(document.uri, { version: document.version, diagnostics });
+                void validateTextDocument(latest);
             })
             .catch(() => undefined);
     }, delay);
@@ -583,6 +738,12 @@ function applySettings(settings) {
     if (typeof source.projectProgram === "boolean") {
         globalSettings.projectProgram = source.projectProgram;
     }
+    if (Array.isArray(source.compilerIgnoredCodes)) {
+        globalSettings.compilerIgnoredCodes = source.compilerIgnoredCodes.filter((code) => Number.isInteger(code));
+    }
+    if (typeof source.compilerReportImplicitAny === "boolean") {
+        globalSettings.compilerReportImplicitAny = source.compilerReportImplicitAny;
+    }
     if (typeof source.projectDiagnostics === "boolean") {
         globalSettings.projectDiagnostics = source.projectDiagnostics;
     }
@@ -622,4 +783,3 @@ async function runProjectDiagnostics() {
 
 documents.listen(connection);
 connection.listen();
-//# sourceMappingURL=index.js.map

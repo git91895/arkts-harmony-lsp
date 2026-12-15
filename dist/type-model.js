@@ -210,4 +210,3 @@ export function getTypeAtPosition(tree, line, character) {
     }
     return null;
 }
-//# sourceMappingURL=type-model.js.map

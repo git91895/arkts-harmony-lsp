@@ -3,6 +3,14 @@ import ArkTSModule from "tree-sitter-arkts";
 const parser = new Parser();
 parser.setLanguage(ArkTSModule.ArkTS);
 const parseCache = new Map();
+const MAX_PARSE_CACHE = 128;
+function rememberParse(cacheKey, entry) {
+    parseCache.delete(cacheKey);
+    parseCache.set(cacheKey, entry);
+    while (parseCache.size > MAX_PARSE_CACHE) {
+        parseCache.delete(parseCache.keys().next().value);
+    }
+}
 export function clearParseCache(uri) {
     if (uri) {
         parseCache.delete(uri);
@@ -237,6 +245,8 @@ export function parseArkTS(document) {
     const cached = parseCache.get(cacheKey);
     const hash = contentHash(source);
     if (cached && cached.version === document.version && cached.contentHash === hash) {
+        parseCache.delete(cacheKey);
+        parseCache.set(cacheKey, cached);
         return cached.tree;
     }
     // Full re-parse (incremental path handled by parseArkTSIncremental)
@@ -248,7 +258,7 @@ export function parseArkTS(document) {
         rootNode,
         document,
     };
-    parseCache.set(cacheKey, { version: document.version, contentHash: hash, tree: result, rawTree });
+    rememberParse(cacheKey, { version: document.version, contentHash: hash, tree: result, rawTree });
     return result;
 }
 /**
@@ -267,6 +277,8 @@ export function parseArkTSIncremental(document) {
     const hash = contentHash(source);
     // Exact cache hit
     if (cached && cached.version === document.version && cached.contentHash === hash) {
+        parseCache.delete(cacheKey);
+        parseCache.set(cacheKey, cached);
         return cached.tree;
     }
     // If we have a rawTree that was edited via applyDocumentEdit, do incremental parse
@@ -279,7 +291,7 @@ export function parseArkTSIncremental(document) {
             rootNode,
             document,
         };
-        parseCache.set(cacheKey, { version: document.version, contentHash: hash, tree: result, rawTree });
+        rememberParse(cacheKey, { version: document.version, contentHash: hash, tree: result, rawTree });
         return result;
     }
     // Fallback to full parse
@@ -1385,4 +1397,3 @@ function extractStringArgumentsFromDecorator(deco) {
         .filter((c) => c.type === "string")
         .map((c) => c.children.find((sc) => sc.type === "string_fragment")?.text ?? c.text);
 }
-//# sourceMappingURL=parser.js.map

@@ -80,4 +80,3 @@ export function buildTypeInlayHints(tree) {
     }
     return hints;
 }
-//# sourceMappingURL=type-inlay.js.map

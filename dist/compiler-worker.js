@@ -10,6 +10,9 @@ parentPort?.on("message", (message) => {
         process.exit(0);
     }
     const { id, uri, text, version, maxProblems, options } = message;
+    // Tell the client that this request is now running so its timeout starts
+    // with the compile, not while it waits behind another file in the queue.
+    parentPort.postMessage({ type: "start", id });
     try {
         const document = TextDocument.create(uri, "arkts", version ?? 1, text ?? "");
         const diagnostics = collectCompilerDiagnostics(document, maxProblems ?? 100, {

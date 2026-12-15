@@ -6,7 +6,26 @@ import { createHash } from "node:crypto";
 // Small persistent cache for SDK-derived indexes. Keys include the SDK mtime so
 // an SDK upgrade invalidates everything; values may recursively contain Map/Set.
 
-const directory = join(tmpdir(), "arkts-lsp-cache");
+const directoryName = `arkts-lsp-cache-${typeof process.getuid === "function" ? process.getuid() : "user"}`;
+
+function cacheDirectory() {
+    const directory = join(tmpdir(), directoryName);
+    try {
+        mkdirSync(directory, { recursive: true, mode: 0o700 });
+        const stat = statSync(directory);
+        if (!stat.isDirectory()) {
+            return null;
+        }
+        if (typeof process.getuid === "function") {
+            if (stat.uid !== process.getuid() || (stat.mode & 0o022) !== 0) {
+                return null;
+            }
+        }
+        return directory;
+    } catch {
+        return null;
+    }
+}
 
 function encode(value) {
     if (value instanceof Map) {
@@ -41,6 +60,9 @@ function decode(value) {
         }
         const result = {};
         for (const [key, item] of Object.entries(value)) {
+            if (key === "__proto__" || key === "constructor" || key === "prototype") {
+                continue;
+            }
             result[key] = decode(item);
         }
         return result;
@@ -49,6 +71,10 @@ function decode(value) {
 }
 
 export function diskCache(key, compute) {
+    const directory = cacheDirectory();
+    if (!directory) {
+        return compute();
+    }
     const file = join(directory, `${createHash("sha1").update(key).digest("hex")}.json`);
     try {
         return decode(JSON.parse(readFileSync(file, "utf8")));
@@ -57,8 +83,7 @@ export function diskCache(key, compute) {
     }
     const value = compute();
     try {
-        mkdirSync(directory, { recursive: true });
-        writeFileSync(file, JSON.stringify(encode(value)));
+        writeFileSync(file, JSON.stringify(encode(value)), { mode: 0o600 });
     } catch {
         // a read-only temp directory only costs the cache, not correctness
     }

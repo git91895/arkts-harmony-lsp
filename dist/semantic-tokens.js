@@ -92,4 +92,3 @@ function encodeSemanticTokens(tokens) {
     }
     return data;
 }
-//# sourceMappingURL=semantic-tokens.js.map

@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import { TextDocument } from "vscode-languageserver-textdocument";
 import { collectTypeDiagnostics } from "../dist/type-diagnostics.js";
+import { listSdkModuleSpecifiers } from "../dist/sdk-resolver.js";
 
 let sequence = 0;
+const sdkAvailable = listSdkModuleSpecifiers().length > 0;
 
 function codes(text) {
     sequence += 1;
@@ -26,7 +28,9 @@ expectCodes("assignment to a local", "function f() {\n  let total: number = 0;\n
 expectCodes("argument type", "function add(a: number, b: number): number {\n  return a + b;\n}\n\nadd(1, 'two');\n", ["arkts-type-not-assignable"]);
 expectCodes("return type", "function title(): string {\n  return 42;\n}\n", ["arkts-type-not-assignable"]);
 expectCodes("enum member", "enum Mode { A, B }\n\nconst mode = Mode.C;\n", ["arkts-unknown-enum-member"]);
-expectCodes("sdk enum member", "const weight = FontWeight.Mediumm;\n", ["arkts-unknown-enum-member"]);
+if (sdkAvailable) {
+    expectCodes("sdk enum member", "const weight = FontWeight.Mediumm;\n", ["arkts-unknown-enum-member"]);
+}
 expectCodes("unknown member", "interface Point { x: number; y: number }\n\nfunction draw(point: Point) {\n  point.x;\n  point.z;\n}\n", ["arkts-unknown-member"]);
 expectCodes("too few arguments", "function add(a: number, b: number): number {\n  return a + b;\n}\n\nadd(1);\n", ["arkts-argument-count"]);
 expectCodes("too many arguments", "function greet(name: string): void {\n}\n\ngreet('a', 'b');\n", ["arkts-argument-count"]);
@@ -56,5 +60,7 @@ expectClean("any and named types", "const data: any = 'a';\nconst record: Record
 expectClean("inheritance from an unresolved base", "class Base {\n}\n\nclass Request extends Base {\n  run(): void {\n    this.anything();\n  }\n}\n");
 expectClean("calls of sdk functions", "const values = Number.parseInt('1', 10);\n");
 expectClean("member access on an sdk typed value", "function f(store: relationalStore.RdbStore) {\n  store.close();\n}\n");
+expectClean("comments in parameter and argument lists", "function f(a: number, b: number): void {}\nf(1, /* note */ 2);\nfunction g(/* note */ a: number): void {}\ng(1);\n");
+expectCodes("new expression inference", "class Foo { name: string = ''; }\nconst x = new Foo();\nx.age = 1;\n", ["arkts-unknown-member"]);
 
 console.log("type checks passed");

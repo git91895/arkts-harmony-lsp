@@ -1,6 +1,6 @@
 # arkts-harmony-lsp
 
-Source: https://github.com/git91895/arkts-harmony-lsp · current version **0.3.0**
+Source: https://github.com/git91895/arkts-harmony-lsp · current version **0.3.1**
 
 ArkTS language server for HarmonyOS. It reports diagnostics, completes, hovers, navigates, quick-fixes, and formats `.ets` files.
 
@@ -10,7 +10,7 @@ Maintainer: [qiqi2026](https://www.npmjs.com/~qiqi2026). This package continues 
 
 ## Install and run
 
-Node.js 20 or newer is required. Set `OHOS_SDK_ROOT` to the HarmonyOS SDK root, usually DevEco Studio's `sdk/default`; it may also point at a `sdk` directory containing `default/` or version-numbered subdirectories.
+Node.js 22 or newer is required. Set `OHOS_SDK_ROOT` to the HarmonyOS SDK root, usually DevEco Studio's `sdk/default`; it may also point at a `sdk` directory containing `default/` or version-numbered subdirectories.
 
 When it is unset the server probes per platform:
 
@@ -23,13 +23,15 @@ npm install -g arkts-harmony-lsp
 arkts-lsp --stdio
 ```
 
+`arkts-lsp --help` and `--version` print usage/version; the server always uses stdio. Compiler diagnostics prefer the local DevEco Studio HarmonyOS SDK and fall back to the bundled `ohos-typescript@4.9.5-r11` package when no SDK is found. SDK-backed types, API level/permission checks, and SDK completion still need the full SDK. The Code Linter needs DevEco's `codelinter` plugin. It probes the standard DevEco locations on macOS and Windows, and `DEVECO_CODELINTER_CLI` can point at `plugins/codelinter/run/index.js`.
+
 ## What it does
 
 ### Diagnostics
 
 - **DevEco compiler**: loads the SDK's `ohos-typescript@4.9.5-r4`, runs the official `ArkTSLinter_1_1` and the semantic/syntactic diagnostics (`Cannot find name`, type mismatches, unknown keywords, ...) with DevEco's wording, positions, and severities. Compiler flags mirror `ets-loader/tsconfig.json`, SDK modules resolve through `@ohos.*`, and ohpm packages go through the project resolver.
-- **Worker thread**: compiler diagnostics run off the main thread, about 0.7 seconds after typing stops; hover during a check answers in ~20 ms.
-- **Code Linter**: runs DevEco's `plugins/codelinter` CLI with the project's `code-linter.json5` (`@security/*`, `@performance/*`, `@typescript-eslint/*`), on open and save only.
+- **Worker thread**: compiler diagnostics run off the main thread, about 0.7 seconds after typing stops; the server thread only probes availability and does not load `ohos-typescript`, so hover still answers in ~20 ms during a check.
+- **Code Linter**: runs DevEco's `plugins/codelinter` CLI with the project's `code-linter.json5` (`@security/*`, `@performance/*`, `@typescript-eslint/*`) for open/saved `.ets`/`.ts` files.
 - **API level**: compares `compatibleSdkVersion` from `build-profile.json5` with the `@since` tag of imports, namespace members, framework methods such as `this.getUniqueId()`, and SDK class/interface members such as `context.startAbility` and `window.Window.show`.
 - **Deprecation hints**: `@deprecated since N` is shown as a hint.
 - **Permissions**: `@permission` tags (including class members) are compared with the module's `requestPermissions`.
@@ -39,7 +41,8 @@ arkts-lsp --stdio
 - **Unused declarations**: imports, locals, and parameters as hints (`_`-prefixed names, method parameters, and parameters inside type signatures are skipped).
 - **Config**: `module.json5` `srcEntry`/`mainElement`/`$profile:`/icon and label resources/`deviceTypes`/`module.type`/`extensionAbility.type`/permission names/metadata; `app.json5` `bundleName`/`versionCode`/resources; `build-profile.json5` `compatibleSdkVersion` and `modules[].srcPath`.
 - **Project diagnostics**: three seconds after startup, files that are not open get a lightweight pass (structure rules, resources, routes, unused declarations, component arguments, API level) published through `publishDiagnostics`.
-- **Fallback rules**: without an SDK, a built-in ArkTS rule set and a lightweight type model cover `var`, `any`, `delete`, destructuring, decorators, and ArkUI structure checks (missing `build()`, `@Entry` without `@Component`, `build()` with parameters, ...).
+- **ArkTS rules without an SDK**: the bundled `ohos-typescript@4.9.5-r11` package runs the official `ArkTSLinter` (its rule-id set matches the 115 rule ids in the SDK), selecting 1.0 or 1.1 from `build-profile.json5`'s `arkTSVersion`. Without SDK component and module declarations, some type-dependent results may be incomplete.
+- **Built-in lightweight rules**: used only when `compilerDiagnostics:false` or when the bundled compiler cannot be loaded. They include a tree-sitter rule set, a lightweight type model, and ArkUI structure checks (missing `build()`, `@Entry` without `@Component`, `build()` with parameters, ...); this is not the complete official rule set.
 
 ### Completion
 
@@ -54,7 +57,7 @@ arkts-lsp --stdio
 ### Hover and definition
 
 - Hover: declared types (including generics), inferred call return types, member signatures (local, cross-module, SDK), loop variables.
-- Definition: local variables/parameters/fields, imported symbols, and SDK symbols.
+- Definition: local variables/parameters/fields, imported symbols, and SDK symbols. `$r('app.media.icon')`, `$r('app.string.*')`, `$r('app.profile.*')`, and `$rawfile()` open the resource file (`base` first when several qualifiers match).
 
 ### Quick Fix
 
@@ -86,7 +89,9 @@ Passed through LSP `initializationOptions` or `workspace/didChangeConfiguration`
     "codeLinter": true,
     "projectProgram": true,
     "projectDiagnostics": true,
-    "projectDiagnosticsLimit": 400
+    "projectDiagnosticsLimit": 400,
+    "compilerIgnoredCodes": [1219, 2307, 2348, 2688, 2693, 2792],
+    "compilerReportImplicitAny": false
   }
 }
 ```
@@ -95,7 +100,9 @@ Passed through LSP `initializationOptions` or `workspace/didChangeConfiguration`
 |---|---|---|
 | `format.width` | 120 | Formatting column width |
 | `format.forceBraces` | true | Add braces to single-line `if/for/while/do` |
-| `compilerDiagnostics` | true | Use the DevEco compiler; false keeps only built-in rules |
+| `compilerDiagnostics` | true | Prefer the local SDK compiler, else the bundled `ohos-typescript`; false keeps only built-in rules |
+| `compilerIgnoredCodes` | `[1219, 2307, 2348, 2688, 2693, 2792]` | TypeScript diagnostic codes to ignore; set to `[]` for the full output |
+| `compilerReportImplicitAny` | false | Report implicit-`any` `arkts-no-any-unknown` findings; `true` matches DevEco's full output |
 | `codeLinter` | true | Run the Code Linter on open/save |
 | `projectProgram` | true | Include the module's other `.ets` files in the compiler program |
 | `projectDiagnostics` | true | Check files that are not open after startup |
@@ -109,21 +116,29 @@ Passed through LSP `initializationOptions` or `workspace/didChangeConfiguration`
 - API level and permission checks cover direct references only; indirect requirements are not followed.
 - Add-import covers project symbols and top-level exports of `api/@ohos.*.d.ts`; `@kit.*` and HAR/HSP internals are not looked up yet.
 - Type inference is heuristic: overloads are not selected by argument count, ternary branches with different types pick one, and generic constraints only follow a single `extends`.
-- The fallback type checks are a lightweight model, not `tsc`: no cross-file resolution or strict null checks.
+- With `compilerDiagnostics:false`, the built-in type checks are a lightweight model, not `tsc`: no cross-file resolution or strict null checks.
 - Formatting is not a byte-for-byte copy of DevEco Studio's formatter; individual line breaks can differ.
-- The default SDK location only covers macOS DevEco installations; set `OHOS_SDK_ROOT` elsewhere.
+- The npm package ships prebuilt tree-sitter-arkts binaries only for darwin-arm64, linux-x64, and win32-x64; other platforms need to build from the source repository.
 - The official language service inside DevEco Studio is not included.
 
 ## Development and testing
 
 Sources live directly in `dist/*.js`; there is no build step. Tests:
 
+`vendor/tree-sitter-arkts` is upstream 0.3.0 with a small export-shape shim plus the missing `common/` and `queries/` files; the published package only contains `dist/` and the prebuilt binaries needed at runtime.
+
 ```bash
-npm test                 # 17 check scripts
-npm run smoke            # end-to-end LSP smoke test
-npm run test:compiler    # compiler worker (needs the SDK)
-npm run test:codelinter  # Code Linter (needs DevEco)
+npm test                 # 15 unit/rule checks, no SDK required
+npm run test:sdk         # 6 SDK checks; prints SKIP when no SDK is found
+npm run test:all         # unit + sdk
+npm run smoke            # real LSP process end-to-end smoke test, no SDK required
+npm run test:lsp         # LSP state paths: settings changes and watcher recompilation
+npm run test:compiler    # compiler worker (local SDK or bundled ohos-typescript)
+npm run test:compiler:bundled  # force the bundled ohos-typescript
+npm run test:codelinter  # Code Linter (needs DevEco), builds its own fixture
 ```
+
+`REQUIRE_SDK=1 npm run test:sdk`, `REQUIRE_COMPILER=1 npm run test:compiler`, and `REQUIRE_CODELINTER=1 npm run test:codelinter` turn a missing tool into a failure, which is useful in CI.
 
 ## Changelog
 

@@ -1,13 +1,17 @@
 {
   "name": "arkts-harmony-lsp",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "ArkTS language server with HarmonyOS SDK and ohpm resolution",
   "license": "MIT",
+  "author": "qiqi2026",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/git91895/arkts-harmony-lsp.git"
   },
   "homepage": "https://github.com/git91895/arkts-harmony-lsp",
+  "bugs": {
+    "url": "https://github.com/git91895/arkts-harmony-lsp/issues"
+  },
   "type": "module",
   "main": "dist/index.js",
   "bin": {
@@ -16,16 +20,28 @@
   "files": [
     "dist",
     "bin",
-    "vendor/tree-sitter-arkts",
+    "scripts",
+    "vendor/tree-sitter-arkts/dist",
+    "vendor/tree-sitter-arkts/prebuilds",
+    "vendor/tree-sitter-arkts/package.json",
+    "vendor/tree-sitter-arkts/LICENSE",
+    "vendor/tree-sitter-arkts/README.md",
     "LICENSE",
-    "README.md"
+    "README.md",
+    "README.en.md",
+    "CHANGELOG.md",
+    "THIRD_PARTY_NOTICES.md"
   ],
   "scripts": {
     "start": "node dist/index.js",
     "smoke": "node scripts/smoke.mjs",
-    "test": "node scripts/format-check.mjs && node scripts/diagnostics-check.mjs && node scripts/type-check.mjs && node scripts/resource-check.mjs && node scripts/route-check.mjs && node scripts/unused-check.mjs && node scripts/config-check.mjs && node scripts/apiversion-check.mjs && node scripts/component-args-check.mjs && node scripts/attribute-check.mjs && node scripts/completion-check.mjs && node scripts/code-actions-check.mjs && node scripts/hover-check.mjs && node scripts/definition-check.mjs && node scripts/project-check.mjs && node scripts/perf-check.mjs && node scripts/sdk-root-check.mjs && node scripts/page-diagnostics.mjs",
+    "test": "node scripts/run-tests.mjs unit",
+    "test:sdk": "node scripts/run-tests.mjs sdk",
+    "test:all": "npm test && npm run test:sdk",
+    "test:lsp": "node scripts/lsp-events-check.mjs",
     "test:codelinter": "node scripts/codelinter-check.mjs",
-    "test:compiler": "node scripts/compiler-check.mjs"
+    "test:compiler": "node scripts/compiler-check.mjs",
+    "test:compiler:bundled": "node scripts/compiler-check-bundled.mjs"
   },
   "keywords": [
     "arkts",
@@ -34,9 +50,10 @@
     "harmonyos"
   ],
   "engines": {
-    "node": ">=20"
+    "node": ">=22"
   },
   "dependencies": {
+    "ohos-typescript": "4.9.5-r11",
     "tree-sitter": "^0.25.0",
     "tree-sitter-arkts": "file:vendor/tree-sitter-arkts",
     "vscode-languageserver": "^9.0.1",

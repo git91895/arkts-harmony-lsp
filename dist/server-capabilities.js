@@ -39,4 +39,3 @@ export function buildServerCapabilities() {
         typeHierarchyProvider: true,
     };
 }
-//# sourceMappingURL=server-capabilities.js.map

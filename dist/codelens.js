@@ -73,4 +73,3 @@ function buildTreeSummary(tree) {
     const topLevel = tree.filter((n) => n.path.length === 2);
     return [`🌳 ${topLevel.map((n) => n.name).join(" → ")}`];
 }
-//# sourceMappingURL=codelens.js.map

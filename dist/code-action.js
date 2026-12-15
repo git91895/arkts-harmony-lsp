@@ -62,4 +62,3 @@ function buildTodoRemovalRange(document, line) {
             : { line, character: currentLine.length },
     };
 }
-//# sourceMappingURL=code-action.js.map

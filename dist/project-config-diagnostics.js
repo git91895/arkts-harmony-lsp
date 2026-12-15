@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, readdirSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { basename, dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { DiagnosticSeverity } from "vscode-languageserver/node.js";
@@ -62,17 +62,24 @@ function elementNames(file) {
 }
 
 function resourceIndex(resourcesDir) {
-    const cached = cache.get(resourcesDir);
+    const key = `${resourcesDir}:${resourceStamp(resourcesDir)}`;
+    const cached = cache.get(key);
     if (cached) {
         return cached;
     }
     const index = new Map();
     if (!existsSync(resourcesDir)) {
-        cache.set(resourcesDir, index);
+        cacheSet(key, index);
         return index;
     }
     const walk = (dir) => {
-        for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        let entries;
+        try {
+            entries = readdirSync(dir, { withFileTypes: true });
+        } catch {
+            return;
+        }
+        for (const entry of entries) {
             const full = join(dir, entry.name);
             if (entry.isDirectory()) {
                 if (entry.name === "element" || entry.name === "media" || entry.name === "profile" || entry.name === "rawfile") {
@@ -101,8 +108,56 @@ function resourceIndex(resourcesDir) {
         }
     };
     walk(resourcesDir);
-    cache.set(resourcesDir, index);
+    cacheSet(key, index);
     return index;
+}
+
+function cacheSet(key, index) {
+    if (cache.size >= 32) {
+        cache.clear();
+    }
+    cache.set(key, index);
+}
+
+function resourceStamp(root) {
+    const parts = [];
+    const walk = (dir) => {
+        let entries;
+        try {
+            entries = readdirSync(dir, { withFileTypes: true });
+            parts.push(statSync(dir).mtimeMs);
+        } catch {
+            return;
+        }
+        for (const entry of entries) {
+            const full = join(dir, entry.name);
+            try {
+                parts.push(statSync(full).mtimeMs);
+            } catch {
+                continue;
+            }
+            if (!entry.isDirectory()) {
+                continue;
+            }
+            if (["element", "media", "profile", "rawfile"].includes(entry.name)) {
+                try {
+                    for (const file of readdirSync(full)) {
+                        try {
+                            parts.push(statSync(join(full, file)).mtimeMs);
+                        } catch {
+                            // skip entries that disappear while we scan
+                        }
+                    }
+                } catch {
+                    // unreadable resource directory
+                }
+            } else {
+                walk(full);
+            }
+        }
+    };
+    walk(root);
+    return parts.join(":");
 }
 
 export function collectProjectConfigDiagnostics(document, maxProblems = 50) {

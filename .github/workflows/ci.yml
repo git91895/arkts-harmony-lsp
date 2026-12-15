@@ -1,0 +1,57 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [22, 24]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - run: npm ci
+      - run: npm test
+      - run: npm run test:sdk
+      - run: npm run smoke
+      - run: npm run test:lsp
+      - run: npm run test:compiler
+      - run: npm run test:compiler:bundled
+
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Check packed files
+        run: |
+          npm pack --dry-run --json > pack.json
+          node -e "
+            const files = JSON.parse(require('fs').readFileSync('pack.json', 'utf8'))[0].files.map((file) => file.path);
+            const bad = files.filter((file) => /(^|\/)(node_modules|binding\.gyp)$/.test(file) || file.includes('/node_modules/'));
+            if (bad.length > 0) {
+              console.error('unexpected files in package:', bad.join(', '));
+              process.exit(1);
+            }
+            console.log('package files:', files.length);
+          "
+      - name: Install the packed package in a clean project
+        run: |
+          npm pack --pack-destination "$RUNNER_TEMP"
+          mkdir -p "$RUNNER_TEMP/install-check"
+          cd "$RUNNER_TEMP/install-check"
+          npm init -y
+          npm install "$RUNNER_TEMP"/arkts-harmony-lsp-*.tgz
+          node -e "const Parser = require('tree-sitter'); const ArkTS = require('tree-sitter-arkts'); const parser = new Parser(); parser.setLanguage(ArkTS); console.log(parser.parse('struct S { build() {} }').rootNode.type)"

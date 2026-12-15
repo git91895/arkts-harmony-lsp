@@ -2,13 +2,16 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, extname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { TextDocument } from "vscode-languageserver-textdocument";
+import { resolveOhpmFile } from "./harmony-project.js";
 const projectRootMarkers = [
     "AppScope/app.json5",
     "hvigorfile.ts",
     "build-profile.json5",
     "oh-package.json5",
 ];
-const ignoredDirectories = new Set([".git", "node_modules", "dist", "build", ".hvigor"]);
+const ignoredDirectories = new Set([".git", "node_modules", "oh_modules", "dist", "build", ".hvigor", ".preview"]);
+const PROJECT_CACHE_TTL_MS = 30_000;
+const projectDocumentCache = new Map();
 const resolvableExtensions = [".ets", ".ts", ".d.ts"];
 const builtinKitApis = {
     CoreFileKit: {
@@ -45,6 +48,30 @@ export function listProjectSourceFiles(root) {
     walkDirectory(root, results);
     return results.sort();
 }
+export function invalidateProjectContextCache() {
+    projectDocumentCache.clear();
+}
+function readProjectDocument(filePath) {
+    try {
+        return TextDocument.create(pathToFileURL(filePath).toString(), languageIdForPath(filePath), 0, readFileSync(filePath, "utf8"));
+    } catch {
+        // Unreadable, locked, or concurrently deleted files must not break the request.
+        return null;
+    }
+}
+function cachedProjectDocuments(root) {
+    const now = Date.now();
+    const cached = projectDocumentCache.get(root);
+    if (cached && now - cached.at < PROJECT_CACHE_TTL_MS) {
+        return cached.documents;
+    }
+    if (projectDocumentCache.size > 32) {
+        projectDocumentCache.clear();
+    }
+    const documents = listProjectSourceFiles(root).map(readProjectDocument).filter(Boolean);
+    projectDocumentCache.set(root, { at: now, documents });
+    return documents;
+}
 export function buildProjectContext(sourceUri, openDocuments) {
     if (!sourceUri.startsWith("file://")) {
         return { root: null, documents: openDocuments };
@@ -55,14 +82,7 @@ export function buildProjectContext(sourceUri, openDocuments) {
         return { root: null, documents: openDocuments };
     }
     const openDocumentMap = new Map(openDocuments.map((document) => [document.uri, document]));
-    const documents = listProjectSourceFiles(root).map((filePath) => {
-        const uri = pathToFileURL(filePath).toString();
-        const openDocument = openDocumentMap.get(uri);
-        if (openDocument) {
-            return openDocument;
-        }
-        return TextDocument.create(uri, languageIdForPath(filePath), 0, readFileSync(filePath, "utf8"));
-    });
+    const documents = cachedProjectDocuments(root).map((document) => openDocumentMap.get(document.uri) ?? document);
     return { root, documents };
 }
 export function collectWorkspaceProjectContexts(openDocuments) {
@@ -118,6 +138,117 @@ export function resolveRelativeModule(fromUri, specifier, documents) {
     }
     return null;
 }
+const DEPENDENCY_WALK_LIMIT = 200;
+function importSpecifiers(text) {
+    const specifiers = [];
+    const pattern = /(?:from\s*|import\s*\(\s*|import\s*)["']([^"']+)["']/gu;
+    for (const match of text.matchAll(pattern)) {
+        specifiers.push(match[1]);
+    }
+    return specifiers;
+}
+function uriForFile(filePath, openDocuments) {
+    for (const document of openDocuments) {
+        try {
+            if (fileURLToPath(document.uri) === filePath) {
+                return document.uri;
+            }
+        } catch {
+            // ignore documents whose URI is not a file path
+        }
+    }
+    return pathToFileURL(filePath).toString();
+}
+function resolveImportUri(fromUri, specifier, openDocuments) {
+    if (specifier.startsWith(".")) {
+        return resolveRelativeModule(fromUri, specifier, openDocuments)?.uri ?? null;
+    }
+    if (!fromUri.startsWith("file://")) {
+        return null;
+    }
+    let fromFile;
+    try {
+        fromFile = fileURLToPath(fromUri);
+    } catch {
+        return null;
+    }
+    const resolved = resolveOhpmFile(fromFile, specifier);
+    return resolved ? uriForFile(resolved, openDocuments) : null;
+}
+function readDependencyText(uri, openDocuments) {
+    const openDocument = openDocuments.find((document) => document.uri === uri);
+    if (openDocument) {
+        return openDocument.getText();
+    }
+    try {
+        return readFileSync(fileURLToPath(uri), "utf8");
+    } catch {
+        return null;
+    }
+}
+// Open documents that import `changedUris`, including through a closed barrel
+// (`Index` -> `./barrel` -> `./Foo`) and through a package specifier
+// (`import { Foo } from '@bundle/lib'`). Package graphs are only entered from
+// an open document; files reached that way are then followed by relative
+// re-exports, so a dependency's own dependencies are not walked.
+export function openCompilerDependents(openDocuments, changedUris) {
+    const openUris = new Set(openDocuments.map((document) => document.uri));
+    const importsOf = new Map();
+    const pending = openDocuments.map((document) => ({ uri: document.uri, followPackages: true }));
+    const queued = new Set(openUris);
+    let scanned = 0;
+    while (pending.length > 0 && scanned < DEPENDENCY_WALK_LIMIT) {
+        const current = pending.pop();
+        scanned += 1;
+        const text = readDependencyText(current.uri, openDocuments);
+        const targets = [];
+        if (text !== null) {
+            for (const specifier of importSpecifiers(text)) {
+                if (!specifier.startsWith(".") && !current.followPackages) {
+                    continue;
+                }
+                const target = resolveImportUri(current.uri, specifier, openDocuments);
+                if (!target || target === current.uri) {
+                    continue;
+                }
+                targets.push(target);
+                if (!queued.has(target)) {
+                    queued.add(target);
+                    pending.push({ uri: target, followPackages: false });
+                }
+            }
+        }
+        importsOf.set(current.uri, targets);
+    }
+    const reverse = new Map();
+    for (const [from, targets] of importsOf) {
+        for (const target of targets) {
+            let dependents = reverse.get(target);
+            if (!dependents) {
+                dependents = new Set();
+                reverse.set(target, dependents);
+            }
+            dependents.add(from);
+        }
+    }
+    const dependents = new Set();
+    const queue = [...changedUris];
+    const seen = new Set(changedUris);
+    while (queue.length > 0) {
+        const uri = queue.pop();
+        for (const dependent of reverse.get(uri) ?? []) {
+            if (seen.has(dependent)) {
+                continue;
+            }
+            seen.add(dependent);
+            if (openUris.has(dependent)) {
+                dependents.add(dependent);
+            }
+            queue.push(dependent);
+        }
+    }
+    return dependents;
+}
 export function resolveModuleSpecifier(fromUri, specifier, documents) {
     if (specifier.startsWith(".")) {
         const document = resolveRelativeModule(fromUri, specifier, documents);
@@ -172,7 +303,13 @@ export function listRelativeModuleSpecifiers(fromUri, prefix, documents) {
     return [...specifiers].sort();
 }
 function walkDirectory(current, results) {
-    for (const entry of readdirSync(current, { withFileTypes: true })) {
+    let entries;
+    try {
+        entries = readdirSync(current, { withFileTypes: true });
+    } catch {
+        return;
+    }
+    for (const entry of entries) {
         const fullPath = join(current, entry.name);
         if (entry.isDirectory()) {
             if (!ignoredDirectories.has(entry.name)) {
@@ -214,4 +351,3 @@ function buildVirtualModuleDocument(specifier, exports) {
     const body = exports.length > 0 ? exports.map((name) => `export const ${name} = undefined;`).join("\n") : "export {};";
     return TextDocument.create(`arkts-lsp:${specifier}`, "typescript", 0, body);
 }
-//# sourceMappingURL=project.js.map

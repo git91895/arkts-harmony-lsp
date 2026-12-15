@@ -308,4 +308,3 @@ function dedupeTextEdits(changes) {
         return [uri, uniqueEdits];
     }));
 }
-//# sourceMappingURL=navigation.js.map

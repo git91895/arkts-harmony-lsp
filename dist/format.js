@@ -40,7 +40,12 @@ const CONTINUES = new Set([
     "+=", "-=", "*=", "/=", "&=", "|=", "...", "?.",
 ]);
 const WORD = /^[A-Za-z_$][\w$]*$/u;
-const NUMBER = /^(?:\d[\w.]*)n?$/u;
+const NUMBER_SOURCE = String.raw`(?:0[xX][\da-fA-F_]+|0[bB][01_]+|0[oO][0-7_]+|(?:\d[\d_]*(?:\.(?:(?![A-Za-z_$])[\d_]*|(?=[eE][+-]?[\d_]+)))?|\.[\d_]+)(?:[eE][+-]?[\d_]+)?)n?`;
+const NUMBER = new RegExp(`^${NUMBER_SOURCE}$`, "u");
+const NUMBER_PATTERN = new RegExp(NUMBER_SOURCE, "uy");
+const TOKEN_SOURCE = String.raw`${NUMBER_SOURCE}|[A-Za-z_$][\w$]*|===|!==|\.\.\.|\?\.|=>|==|!=|<=|>=|&&|\|\||\?\?|\?:|\+\+|--|[^\s]`;
+const FIRST_TOKEN = new RegExp(String.raw`^(?:${TOKEN_SOURCE})`, "u");
+const LAST_TOKEN = new RegExp(String.raw`(?:${TOKEN_SOURCE})$`, "u");
 
 export function formatArkTS(source, options = {}) {
     if (!source) {
@@ -152,13 +157,21 @@ function tokenize(source) {
             index = text.end;
             continue;
         }
+        if ((character >= "0" && character <= "9") || (character === "." && source[index + 1] >= "0" && source[index + 1] <= "9")) {
+            const number = readNumber(source, index);
+            if (number) {
+                tokens.push({ t: "tok", v: number.value });
+                index = number.end;
+                continue;
+            }
+        }
         const operator = readOperator(source, index);
         if (operator) {
             tokens.push({ t: "tok", v: operator });
             index += operator.length;
             continue;
         }
-        if (WORD.test(character) || character >= "0" && character <= "9") {
+        if (WORD.test(character)) {
             let end = index + 1;
             while (end < source.length && /[\w$]/u.test(source[end])) {
                 end += 1;
@@ -171,6 +184,12 @@ function tokenize(source) {
         index += 1;
     }
     return tokens;
+}
+
+function readNumber(source, start) {
+    NUMBER_PATTERN.lastIndex = start;
+    const result = NUMBER_PATTERN.exec(source);
+    return result ? { value: result[0], end: start + result[0].length } : null;
 }
 
 function readString(source, start) {
@@ -966,8 +985,8 @@ function joinText(left, right, following) {
 }
 
 function lastToken(text) {
-    const match = text.match(/([A-Za-z_$][\w$]*|===|!==|\.\.\.|\?\.|=>|==|!=|<=|>=|&&|\|\||\?\?|\?:|\+\+|--|[^\s])$/u);
-    return match ? match[1] : "";
+    const match = text.match(LAST_TOKEN);
+    return match ? match[0] : "";
 }
 
 function spaceBetween(previous, next, following, beforePrevious = "") {
@@ -999,6 +1018,11 @@ function spaceBetween(previous, next, following, beforePrevious = "") {
         return true;
     }
     if (SPACED_OPERATORS.has(next) && next !== "*" && next !== "|" && next !== "&") {
+        return true;
+    }
+    if (next === "." && /^\d[\d_]*$/u.test(previous)) {
+        // A decimal integer followed by "." would be read as a decimal point
+        // (for example, "1 .toString()" would become the invalid "1.toString()").
         return true;
     }
     if (next === "." || next === "?." || previous === "." || previous === "?.") {
@@ -1108,8 +1132,8 @@ function isUnaryPosition(before) {
 }
 
 function firstToken(text) {
-    const match = text.match(/^([A-Za-z_$][\w$]*|===|!==|\.\.\.|\?\.|=>|==|!=|<=|>=|&&|\|\||\?\?|\?:|\+\+|--|[^\s])/u);
-    return match ? match[1] : "";
+    const match = text.match(FIRST_TOKEN);
+    return match ? match[0] : "";
 }
 
 function write(ctx, text) {

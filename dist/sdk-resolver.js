@@ -56,9 +56,13 @@ function defaultSdkRoots() {
     return roots;
 }
 
-function sdkRoot() {
+export function sdkRootCandidates() {
     const configured = process.env.OHOS_SDK_ROOT?.trim();
-    const candidates = [configured, ...defaultSdkRoots()].filter((candidate) => Boolean(candidate));
+    return [configured, ...defaultSdkRoots()].filter((candidate) => Boolean(candidate));
+}
+
+export function sdkRoot() {
+    const candidates = sdkRootCandidates();
     for (const candidate of candidates) {
         const normalized = normalizeSdkRoot(candidate);
         if (normalized) {

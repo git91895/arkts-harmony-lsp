@@ -490,4 +490,3 @@ export function collectHierarchicalDocumentSymbols(document) {
     }
     return result;
 }
-//# sourceMappingURL=symbols.js.map

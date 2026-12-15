@@ -1,9 +1,10 @@
 import { execFile } from "node:child_process";
-import { existsSync, readFileSync, unlinkSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { DiagnosticSeverity } from "vscode-languageserver/node.js";
+import { sdkRoot } from "./sdk-resolver.js";
 
 // DevEco ships its Code Linter as a Node CLI (`plugins/codelinter/run/index.js`)
 // covering the @performance, @security and @typescript-eslint rule sets that the
@@ -11,13 +12,41 @@ import { DiagnosticSeverity } from "vscode-languageserver/node.js";
 // its JSON report back to LSP diagnostics.
 
 const CLI_RELATIVE = "plugins/codelinter/run/index.js";
-const DEVECO_APP = "/Applications/DevEco-Studio.app/Contents";
 const cache = new Map();
+
+function devEcoRoots() {
+    const roots = [];
+    const configured = process.env.DEVECO_HOME?.trim();
+    if (configured) {
+        roots.push(configured);
+    }
+    // The SDK usually lives inside the DevEco installation: .../sdk/default.
+    let current = sdkRoot();
+    for (let depth = 0; current && depth < 4; depth += 1) {
+        roots.push(current);
+        const parent = dirname(current);
+        if (parent === current) {
+            break;
+        }
+        current = parent;
+    }
+    if (process.platform === "darwin") {
+        roots.push("/Applications/DevEco-Studio.app/Contents");
+    } else if (process.platform === "win32") {
+        for (const base of [process.env.ProgramFiles, process.env["ProgramFiles(x86)"], process.env.LOCALAPPDATA]) {
+            if (base) {
+                roots.push(join(base, "Huawei/DevEco Studio"));
+            }
+        }
+        roots.push(join(homedir(), "AppData/Local/Huawei/DevEco Studio"));
+    }
+    return roots.filter(Boolean);
+}
 
 export function findCodeLinterCli() {
     const candidates = [
         process.env.DEVECO_CODELINTER_CLI,
-        join(DEVECO_APP, CLI_RELATIVE),
+        ...devEcoRoots().map((root) => join(root, CLI_RELATIVE)),
     ].filter(Boolean);
     for (const candidate of candidates) {
         if (candidate && existsSync(candidate)) {
@@ -49,6 +78,21 @@ function hash(text) {
         value = ((value << 5) - value + text.charCodeAt(index)) | 0;
     }
     return `${text.length}:${value}`;
+}
+
+function stamp(file) {
+    try {
+        return String(statSync(file).mtimeMs);
+    } catch {
+        return "0";
+    }
+}
+
+function cacheSet(key, diagnostics) {
+    if (cache.size >= 256) {
+        cache.delete(cache.keys().next().value);
+    }
+    cache.set(key, diagnostics);
 }
 
 function severityOf(name) {
@@ -89,38 +133,71 @@ export function collectCodeLinterDiagnostics(document, options = {}) {
             return;
         }
         const text = document.getText();
-        const key = `${filePath}:${hash(text)}`;
+        const config = findConfig(filePath);
+        const key = `${filePath}:${hash(text)}:${cli}:${stamp(cli)}:${config ?? ""}:${config ? stamp(config) : "none"}`;
         const cached = cache.get(key);
         if (cached) {
+            cache.delete(key);
+            cache.set(key, cached);
             resolve(cached);
             return;
         }
-        const report = join(tmpdir(), `arkts-codelinter-${process.pid}-${Date.now()}.json`);
-        const config = findConfig(filePath);
+        // Unique per invocation: save-all launches several lints in the same tick.
+        let reportDirectory;
+        try {
+            reportDirectory = mkdtempSync(join(tmpdir(), "arkts-codelinter-"));
+        } catch {
+            resolve([]);
+            return;
+        }
+        try {
+            chmodSync(reportDirectory, 0o700);
+        } catch {
+            // best effort on platforms with limited chmod support
+        }
+        const report = join(reportDirectory, "report.json");
         const args = ["-f", "json", "-o", report];
         if (config) {
             args.push("-c", config);
         }
         args.push(filePath);
-        execFile(process.execPath, [cli, ...args], { timeout: 30_000, maxBuffer: 8 * 1024 * 1024 }, (error) => {
+        const onDone = (error) => {
             let diagnostics = [];
+            let reportParsed = false;
             if (existsSync(report)) {
                 try {
-                    diagnostics = parseReport(readFileSync(report, "utf8"), filePath);
+                    const parsed = parseReport(readFileSync(report, "utf8"), filePath);
+                    if (parsed) {
+                        diagnostics = parsed;
+                        reportParsed = true;
+                    }
                 } catch {
                     diagnostics = [];
                 }
-                try {
-                    unlinkSync(report);
-                } catch {
-                    // ignore
-                }
             }
-            if (!error || diagnostics.length > 0) {
-                cache.set(key, diagnostics);
+            try {
+                rmSync(reportDirectory, { recursive: true, force: true });
+            } catch {
+                // ignore cleanup failures
+            }
+            // The CLI can exit non-zero while still writing a complete report
+            // (ESLint-style tools do this when findings exist). Cache a valid
+            // report even when the process reported an error.
+            if (!error || reportParsed) {
+                cacheSet(key, diagnostics);
             }
             resolve(diagnostics);
-        });
+        };
+        try {
+            execFile(process.execPath, [cli, ...args], { timeout: 30_000, maxBuffer: 8 * 1024 * 1024 }, onDone);
+        } catch {
+            try {
+                rmSync(reportDirectory, { recursive: true, force: true });
+            } catch {
+                // ignore cleanup failures
+            }
+            resolve([]);
+        }
     });
 }
 
@@ -129,7 +206,7 @@ function parseReport(text, filePath) {
     try {
         data = JSON.parse(text);
     } catch {
-        return [];
+        return null;
     }
     const entries = Array.isArray(data) ? data : [data];
     const diagnostics = [];

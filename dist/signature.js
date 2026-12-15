@@ -170,4 +170,3 @@ function resolveThisFieldType(document, position, fieldName, _documents) {
     }
     return null;
 }
-//# sourceMappingURL=signature.js.map

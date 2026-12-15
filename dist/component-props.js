@@ -125,4 +125,3 @@ function extractTypeFromDeclaration(declaration) {
     const match = /:\s*([^=\n]+)/u.exec(declaration);
     return match ? match[1].trim() : "";
 }
-//# sourceMappingURL=component-props.js.map

@@ -255,4 +255,3 @@ function isEscaped(text, index) {
     }
     return backslashCount % 2 === 1;
 }
-//# sourceMappingURL=selection-range.js.map

@@ -47,4 +47,3 @@ export function buildTypeHover(document, position) {
         },
     };
 }
-//# sourceMappingURL=type-hover.js.map

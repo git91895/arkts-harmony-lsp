@@ -144,7 +144,7 @@ function nodesOfTypes(tree, types) {
 function signatureOf(fnNode) {
     const parameters = childOfType(fnNode, "formal_parameters");
     const params = [];
-    for (const parameter of parameters?.children ?? []) {
+    for (const parameter of (parameters?.children ?? []).filter((child) => child.type !== "comment")) {
         const name = parameter.children.find((child) => child.type === "identifier")?.text ?? null;
         const annotation = parameter.children.find((child) => child.type === "type_annotation");
         const text = parameter.text;
@@ -515,7 +515,7 @@ function declaratorType(declarator, name) {
     if (annotation) {
         return typeText(annotation);
     }
-    const created = /=s*new\s+([A-Za-z_$][\w$]*)/u.exec(declarator.text);
+    const created = /=\s*new\s+([A-Za-z_$][\w$]*)/u.exec(declarator.text);
     return created ? created[1] : null;
 }
 
@@ -582,8 +582,9 @@ function checkArguments(context) {
         if (!signature) {
             return;
         }
-        for (let index = 0; index < args.children.length; index += 1) {
-            const value = args.children[index];
+        const values = args.children.filter((child) => child.type !== "comment");
+        for (let index = 0; index < values.length; index += 1) {
+            const value = values[index];
             const parameter = signature.params[index];
             if (!parameter || !parameter.type) {
                 continue;
@@ -717,7 +718,7 @@ function checkCallArity(context) {
         }
         const required = signature.params.filter((parameter) => !parameter.optional).length;
         const maximum = signature.params.length;
-        const given = args.children.length;
+        const given = args.children.filter((child) => child.type !== "comment").length;
         if (given < required) {
             push(context, node, `Expected at least ${required} arguments, but got ${given}.`, "arkts-argument-count");
         } else if (given > maximum) {

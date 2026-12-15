@@ -69,4 +69,3 @@ export function findSymbolInWorkspace(name) {
     }
     return results;
 }
-//# sourceMappingURL=workspace-indexer.js.map

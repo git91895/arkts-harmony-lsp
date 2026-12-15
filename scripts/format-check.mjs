@@ -295,4 +295,17 @@ assert.deepEqual(range, {
     newText: "  return 1",
 });
 
+check("keeps numeric exponents and separators", "const tiny = 1e-5;\nconst huge = 1E+5;\nconst grouped = 1_000;\nconst big = 123n;\n",
+    "const tiny = 1e-5;\nconst huge = 1E+5;\nconst grouped = 1_000;\nconst big = 123n;\n");
+check("keeps leading-dot numbers", "const half = .5;\n", "const half = .5;\n");
+check("keeps the space before an integer member access dot",
+    "const a = 1 .toString();\nconst b = 1_000 .toString();\n",
+    "const a = 1 .toString();\nconst b = 1_000 .toString();\n");
+check("keeps member access after non-ambiguous numeric literals",
+    "const a = 1..toString();\nconst b = 0xFF.toString();\nconst c = 1.0.toString();\nconst d = 1e2.toString();\nconst e = 1n.toString();\n",
+    "const a = 1..toString();\nconst b = 0xFF.toString();\nconst c = 1.0.toString();\nconst d = 1e2.toString();\nconst e = 1n.toString();\n");
+check("does not join an invalid integer member access into the number",
+    "const a = 1.toString();\n",
+    "const a = 1 .toString();\n");
+
 console.log("format checks passed");

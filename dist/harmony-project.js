@@ -1,10 +1,15 @@
-import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { existsSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 const SOURCE_EXTENSIONS = [".ets", ".ts", ".d.ets", ".d.ts"];
 
 export function resolveOhpmFile(fromFile, specifier) {
     if (!fromFile || !specifier || specifier.startsWith(".") || !specifier.includes("/")) {
+        return null;
+    }
+    const segments = specifier.split(/[\\/]/u);
+    if (segments.some((segment) => segment === "" || segment === "." || segment === "..")
+        || specifier.startsWith("/") || /^[A-Za-z]:/u.test(specifier) || specifier.includes("\0")) {
         return null;
     }
     let dir = dirname(fromFile);
@@ -27,7 +32,14 @@ function packageEntry(dir) {
     try {
         const stat = statSync(dir);
         if (!stat.isDirectory()) {
-            return stat.isFile() ? dir : null;
+            if (!stat.isFile()) {
+                return null;
+            }
+            // A direct file specifier (`@scope/pkg/file.ets`) never goes through
+            // the manifest resolver, so the same package-root check has to happen
+            // here. Otherwise a symlink at that path can point outside the package.
+            const root = packageRootOf(resolved) ?? dirname(resolved);
+            return isAllowedPath(root, resolved) ? resolved : null;
         }
     }
     catch {
@@ -41,37 +53,81 @@ function packageEntry(dir) {
             mainName = matched[1];
         }
     }
-    return resolveSource(resolved, mainName);
+    return resolveSource(resolved, mainName, resolved);
 }
 
-function resolveSource(baseDir, specifier) {
+function isInsideDirectory(baseDir, target) {
+    const path = relative(baseDir, target);
+    return path === "" || (!isAbsolute(path) && path !== ".." && !path.startsWith(`..${sep}`));
+}
+
+function isInsideRealDirectory(baseDir, target) {
+    try {
+        return isInsideDirectory(realpathSync(baseDir), realpathSync(target));
+    } catch {
+        return false;
+    }
+}
+
+function isAllowedPath(baseDir, target) {
+    return isInsideDirectory(baseDir, target) && isInsideRealDirectory(baseDir, target);
+}
+
+function packageRootOf(file) {
+    let current = dirname(file);
+    while (true) {
+        if (basename(current) === "oh_modules") {
+            const parts = relative(current, file).split(sep);
+            if (parts.length < 2) {
+                return null;
+            }
+            if (parts[0].startsWith("@")) {
+                return parts.length >= 3 ? join(current, parts[0], parts[1]) : null;
+            }
+            return join(current, parts[0]);
+        }
+        const parent = dirname(current);
+        if (parent === current) {
+            return null;
+        }
+        current = parent;
+    }
+}
+
+function resolveSource(baseDir, specifier, confineRoot = null) {
     const direct = specifier.startsWith(".") || specifier.startsWith("/")
         ? resolve(baseDir, specifier)
         : join(baseDir, specifier);
+    if (confineRoot && !isInsideDirectory(confineRoot, direct)) {
+        return null;
+    }
     if (existsSync(direct)) {
         const stat = statSync(direct);
         if (stat.isFile()) {
-            return direct;
+            return !confineRoot || isAllowedPath(confineRoot, direct) ? direct : null;
         }
         if (stat.isDirectory()) {
             for (const ext of SOURCE_EXTENSIONS) {
                 const indexFile = join(direct, `index${ext}`);
                 if (existsSync(indexFile)) {
-                    return indexFile;
+                    if (!confineRoot || isAllowedPath(confineRoot, indexFile)) {
+                        return indexFile;
+                    }
                 }
             }
         }
     }
     for (const ext of SOURCE_EXTENSIONS) {
         const withExt = `${direct}${ext}`;
-        if (existsSync(withExt) && statSync(withExt).isFile()) {
+        if (existsSync(withExt) && statSync(withExt).isFile()
+            && (!confineRoot || isAllowedPath(confineRoot, withExt))) {
             return withExt;
         }
     }
     return null;
 }
 
-export function findExportedSymbol(file, name, seen = new Set()) {
+export function findExportedSymbol(file, name, seen = new Set(), packageRoot = packageRootOf(file)) {
     if (!file || !name || seen.has(file)) {
         return null;
     }
@@ -91,8 +147,8 @@ export function findExportedSymbol(file, name, seen = new Set()) {
     for (const line of lines) {
         const star = line.match(/^\s*export\s+\*\s+from\s*["']([^"']+)["']/u);
         if (star) {
-            const next = resolveSource(dirname(file), star[1]);
-            const hit = next ? findExportedSymbol(next, name, seen) : null;
+            const next = resolveSource(dirname(file), star[1], packageRoot);
+            const hit = next ? findExportedSymbol(next, name, seen, packageRoot) : null;
             if (hit) {
                 return hit;
             }
@@ -102,7 +158,7 @@ export function findExportedSymbol(file, name, seen = new Set()) {
         if (!clause) {
             continue;
         }
-        const next = resolveSource(dirname(file), clause[2]);
+        const next = resolveSource(dirname(file), clause[2], packageRoot);
         if (!next) {
             continue;
         }
@@ -117,18 +173,18 @@ export function findExportedSymbol(file, name, seen = new Set()) {
                 continue;
             }
             if (!alias) {
-                return findExportedSymbol(next, part, seen) ?? { file: next, line: 0 };
+                return findExportedSymbol(next, part, seen, packageRoot) ?? { file: next, line: 0 };
             }
             if (alias[1] === "default") {
-                return findDefaultExport(next, seen) ?? { file: next, line: 0 };
+                return findDefaultExport(next, seen, packageRoot) ?? { file: next, line: 0 };
             }
-            return findExportedSymbol(next, alias[1], seen) ?? { file: next, line: 0 };
+            return findExportedSymbol(next, alias[1], seen, packageRoot) ?? { file: next, line: 0 };
         }
     }
     return null;
 }
 
-function findDefaultExport(file, seen) {
+function findDefaultExport(file, seen, packageRoot = packageRootOf(file)) {
     const key = `${file}#default`;
     if (!file || seen.has(key)) {
         return null;
@@ -149,8 +205,8 @@ function findDefaultExport(file, seen) {
         if (!forwarded) {
             continue;
         }
-        const next = resolveSource(dirname(file), forwarded[1]);
-        const hit = next ? findDefaultExport(next, seen) : null;
+        const next = resolveSource(dirname(file), forwarded[1], packageRoot);
+        const hit = next ? findDefaultExport(next, seen, packageRoot) : null;
         if (hit) {
             return hit;
         }
@@ -158,7 +214,7 @@ function findDefaultExport(file, seen) {
     return null;
 }
 
-export function listExportNames(file, seen = new Set()) {
+export function listExportNames(file, seen = new Set(), packageRoot = packageRootOf(file)) {
     if (!file || seen.has(file) || seen.size > 80) {
         return [];
     }
@@ -177,9 +233,9 @@ export function listExportNames(file, seen = new Set()) {
         }
         const star = line.match(/^\s*export\s+\*\s+from\s*["']([^"']+)["']/u);
         if (star) {
-            const next = resolveSource(dirname(file), star[1]);
+            const next = resolveSource(dirname(file), star[1], packageRoot);
             if (next) {
-                for (const name of listExportNames(next, seen)) {
+                for (const name of listExportNames(next, seen, packageRoot)) {
                     names.add(name);
                 }
             }

@@ -1,9 +1,10 @@
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
-import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { resolveOhpmFile } from "./harmony-project.js";
+import { normalizeSdkRoot, sdkRootCandidates } from "./sdk-resolver.js";
+import { arkTSVersion, compatibleSdkVersion, compatibleSdkVersionStage } from "./project-config.js";
 import { DiagnosticSeverity } from "vscode-languageserver/node.js";
 
 // Runs the real DevEco toolchain: the SDK ships `ohos-typescript` (Huawei's
@@ -13,10 +14,6 @@ import { DiagnosticSeverity } from "vscode-languageserver/node.js";
 //
 // When the SDK or the compiler is missing, callers fall back to the tree-sitter
 // based checks.
-
-const DEFAULT_SDK_ROOTS = [
-    "/Applications/DevEco-Studio.app/Contents/sdk/default",
-];
 
 const IGNORED_CODES = new Set([
     1219, // decorators are experimental
@@ -29,6 +26,8 @@ const IGNORED_CODES = new Set([
 
 let cachedTs = null;
 let cachedSdk = null;
+let cachedBundled = false;
+let probedMode;
 let cachedOptions = null;
 let componentFiles = null;
 const programCache = new Map();
@@ -38,55 +37,116 @@ export function setCompilerDocuments(provider) {
     documentsProvider = provider;
 }
 
-function sdkRoots() {
-    const configured = process.env.OHOS_SDK_ROOT?.trim();
-    return [
-        configured,
-        ...DEFAULT_SDK_ROOTS,
-        join(homedir(), "OpenHarmony/Sdk"),
-        join(homedir(), "Library/OpenHarmony/Sdk"),
-    ].filter(Boolean);
-}
-
 function findCompiler() {
-    if (cachedTs !== null) {
+    if (cachedTs) {
         return cachedTs;
     }
-    for (const root of sdkRoots()) {
-        const tsPath = join(root, "openharmony/ets/build-tools/ets-loader/node_modules/typescript");
-        if (existsSync(join(tsPath, "lib/typescript.js"))) {
+    if (process.env.ARKTS_FORCE_BUNDLED_COMPILER !== "1") {
+        for (const candidate of sdkRootCandidates()) {
+            const root = normalizeSdkRoot(candidate);
+            if (!root) {
+                continue;
+            }
+            const tsPath = join(root, "openharmony/ets/build-tools/ets-loader/node_modules/typescript");
+            if (!existsSync(join(tsPath, "lib/typescript.js"))) {
+                continue;
+            }
             try {
                 const require = createRequire(import.meta.url);
                 cachedTs = require(tsPath);
                 cachedSdk = root;
+                cachedBundled = false;
                 return cachedTs;
             } catch {
-                cachedTs = false;
-                return false;
+                // Try the next SDK candidate instead of caching a broken path.
+                continue;
             }
         }
     }
-    cachedTs = false;
-    return false;
+    // No usable SDK: fall back to the official ohos-typescript package so the
+    // same ArkTS linter rules are available without a DevEco installation.
+    try {
+        const require = createRequire(import.meta.url);
+        cachedTs = require("ohos-typescript");
+        cachedSdk = null;
+        cachedBundled = true;
+        return cachedTs;
+    } catch {
+        return false;
+    }
+}
+
+export function usingBundledCompiler() {
+    if (cachedTs) {
+        return cachedBundled;
+    }
+    return probeCompilerMode() === "bundled";
+}
+
+function probeCompilerMode() {
+    if (probedMode !== undefined) {
+        return probedMode;
+    }
+    const require = createRequire(import.meta.url);
+    if (process.env.ARKTS_FORCE_BUNDLED_COMPILER !== "1") {
+        for (const candidate of sdkRootCandidates()) {
+            const root = normalizeSdkRoot(candidate);
+            if (!root) {
+                continue;
+            }
+            const tsPath = join(root, "openharmony/ets/build-tools/ets-loader/node_modules/typescript");
+            if (!existsSync(join(tsPath, "lib/typescript.js"))) {
+                continue;
+            }
+            try {
+                // Resolve without executing the 40 MB compiler in the server
+                // thread; the worker still loads and runs it.
+                require.resolve(tsPath);
+                probedMode = "sdk";
+                return probedMode;
+            } catch {
+                // Broken SDK install: try the next candidate.
+            }
+        }
+    }
+    try {
+        require.resolve("ohos-typescript");
+        probedMode = "bundled";
+        return probedMode;
+    } catch {
+        probedMode = null;
+        return probedMode;
+    }
+}
+
+function bundledEtsOptions() {
+    try {
+        return JSON.parse(readFileSync(new URL("./ets-options.json", import.meta.url), "utf8"));
+    } catch {
+        return undefined;
+    }
 }
 
 function etsLibraryOptions(ts, sdk) {
     if (cachedOptions) {
         return cachedOptions;
     }
-    let ets = undefined;
-    const configPath = join(sdk, "openharmony/ets/build-tools/ets-loader/tsconfig.json");
-    if (existsSync(configPath)) {
-        try {
-            const text = readFileSync(configPath, "utf8")
-                .replace(/\/\*[\s\S]*?\*\//gu, "")
-                .replace(/\/\/[^\n]*/gu, "");
-            ets = JSON.parse(text).compilerOptions?.ets;
-        } catch {
-            ets = undefined;
+    let ets;
+    if (sdk) {
+        const configPath = join(sdk, "openharmony/ets/build-tools/ets-loader/tsconfig.json");
+        if (existsSync(configPath)) {
+            try {
+                const text = readFileSync(configPath, "utf8")
+                    .replace(/\/\*[\s\S]*?\*\//gu, "")
+                    .replace(/\/\/[^\n]*/gu, "");
+                ets = JSON.parse(text).compilerOptions?.ets;
+            } catch {
+                ets = undefined;
+            }
         }
+    } else {
+        ets = bundledEtsOptions();
     }
-    const etsDir = join(sdk, "openharmony/ets");
     // Mirrors the flags the ETS build uses (ets-loader/tsconfig.json): no
     // `strict`, `noImplicitAny: false`, target es2021. Running stricter than the
     // build would report errors DevEco never shows.
@@ -102,22 +162,29 @@ function etsLibraryOptions(ts, sdk) {
         noEmit: true,
         skipLibCheck: true,
         experimentalDecorators: true,
-        baseUrl: etsDir,
-        // SDK module names use dots (@ohos.data.preferences), so the pattern
-        // must match that, not a path segment.
-        paths: {
-            "@ohos.*": ["api/@ohos.*"],
-            "@kit.*": ["kits/@kit.*"],
-            "@arkts.*": ["arkts/@arkts.*"],
-        },
         types: [],
         ets,
     };
+    if (sdk) {
+        const etsDir = join(sdk, "openharmony/ets");
+        cachedOptions.baseUrl = etsDir;
+        // SDK module names use dots (@ohos.data.preferences), so the pattern
+        // must match that, not a path segment.
+        cachedOptions.paths = {
+            "@ohos.*": ["api/@ohos.*"],
+            "@kit.*": ["kits/@kit.*"],
+            "@arkts.*": ["arkts/@arkts.*"],
+        };
+    }
     return cachedOptions;
 }
 
 function sdkComponentFiles(sdk) {
     if (componentFiles) {
+        return componentFiles;
+    }
+    if (!sdk) {
+        componentFiles = [];
         return componentFiles;
     }
     const dir = join(sdk, "openharmony/ets/component");
@@ -128,7 +195,7 @@ function sdkComponentFiles(sdk) {
 }
 
 export function compilerAvailable() {
-    return Boolean(findCompiler());
+    return probeCompilerMode() !== null;
 }
 
 function sourceVersion(text) {
@@ -234,7 +301,13 @@ function projectSources(filePath, cap = 200) {
         if (files.length >= cap) {
             return;
         }
-        for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        let entries;
+        try {
+            entries = readdirSync(dir, { withFileTypes: true });
+        } catch {
+            return;
+        }
+        for (const entry of entries) {
             if (files.length >= cap) {
                 return;
             }
@@ -257,7 +330,15 @@ function projectSources(filePath, cap = 200) {
 }
 
 function buildProgram(ts, filePath, sdk, includeProject, extraDocuments = [], reuse = false) {
-    const options = etsLibraryOptions(ts, sdk);
+    const options = { ...etsLibraryOptions(ts, sdk) };
+    const sdkVersion = compatibleSdkVersion(filePath);
+    if (sdkVersion !== null) {
+        options.compatibleSdkVersion = sdkVersion;
+        const stage = compatibleSdkVersionStage(filePath);
+        if (stage) {
+            options.compatibleSdkVersionStage = stage;
+        }
+    }
     const roots = [filePath, ...sdkComponentFiles(sdk)];
     if (includeProject && process.env.ARKTS_PROJECT_PROGRAM !== "0") {
         for (const extra of projectSources(filePath)) {
@@ -271,13 +352,15 @@ function buildProgram(ts, filePath, sdk, includeProject, extraDocuments = [], re
     // Reuse is off by default: with unchanged content the builder program
     // returned an empty diagnostic set, and rebuilding costs about the same.
     const program = ts.createEmitAndSemanticDiagnosticsBuilderProgram(roots, options, host, previous);
-    programCache.set(filePath, { program });
+    if (reuse) {
+        programCache.set(filePath, { program });
+    }
     return program;
 }
 
 function isExplicitAny(sourceFile, start, length) {
     const text = sourceFile.text.slice(start, start + Math.max(length ?? 0, 1)).trim();
-    return text === "any" || text === "unknown";
+    return /^(?:any|unknown)\b/u.test(text);
 }
 
 function toRange(ts, sourceFile, start, length) {
@@ -291,7 +374,7 @@ function toRange(ts, sourceFile, start, length) {
 
 export function collectCompilerDiagnostics(document, maxProblems = 200, options = {}) {
     const ts = findCompiler();
-    if (!ts || !cachedSdk || !document.uri.startsWith("file://")) {
+    if (!ts || (!cachedSdk && !cachedBundled) || !document.uri.startsWith("file://")) {
         return [];
     }
     if (!/\.(ets|ts)$/u.test(document.uri)) {
@@ -302,17 +385,16 @@ export function collectCompilerDiagnostics(document, maxProblems = 200, options 
     if (text.length > 400_000 || !existsSync(filePath)) {
         return [];
     }
-    let program;
-    try {
-        program = buildProgram(ts, filePath, cachedSdk, options.projectProgram !== false, options.openDocuments ?? [], options.reuse === true);
-    } catch {
-        return [];
-    }
+    const program = buildProgram(ts, filePath, cachedSdk, options.projectProgram !== false, options.openDocuments ?? [], options.reuse === true);
     const built = program.getProgram();
     const sourceFile = built.getSourceFile(filePath);
     if (!sourceFile) {
         return [];
     }
+    const ignoredCodes = Array.isArray(options.ignoredCodes)
+        ? new Set(options.ignoredCodes.map((code) => Number(code)))
+        : IGNORED_CODES;
+    const reportImplicitAny = options.reportImplicitAny === true;
 
     const diagnostics = [];
     const push = (diagnostic, severity) => {
@@ -341,15 +423,23 @@ export function collectCompilerDiagnostics(document, maxProblems = 200, options 
             }
             return DiagnosticSeverity.Hint;
         };
-        for (const diagnostic of built.getSemanticDiagnostics(sourceFile)) {
-            if (!IGNORED_CODES.has(diagnostic.code)) {
-                push(diagnostic, severityOf(diagnostic));
+        // Without the SDK declarations the TypeScript program cannot resolve
+        // ArkUI components or @ohos modules, so semantic errors would be mostly
+        // noise. Keep the official linter rules and syntax diagnostics instead;
+        // the built-in light type checks still run for local types.
+        if (!cachedBundled) {
+            for (const diagnostic of built.getSemanticDiagnostics(sourceFile)) {
+                if (!ignoredCodes.has(diagnostic.code)) {
+                    push(diagnostic, severityOf(diagnostic));
+                }
             }
         }
         for (const diagnostic of built.getSyntacticDiagnostics(sourceFile)) {
             push(diagnostic, severityOf(diagnostic));
         }
-        const linter = ts.ArkTSLinter_1_1.runArkTSLinter(program, undefined, undefined, "ArkTS_1_1");
+        const version = arkTSVersion(filePath) ?? "1.1";
+        const linterApi = version === "1.0" ? ts.ArkTSLinter_1_0 : ts.ArkTSLinter_1_1;
+        const linter = linterApi.runArkTSLinter(program, undefined, undefined, version);
         for (const diagnostic of linter) {
             if (!diagnostic.file || diagnostic.file.fileName !== filePath) {
                 continue;
@@ -357,13 +447,19 @@ export function collectCompilerDiagnostics(document, maxProblems = 200, options 
             // The linter also flags values whose type became `any` because a
             // module could not be resolved (ohpm packages, missing build context).
             // Only keep the explicit `any` / `unknown` annotations.
-            if (diagnostic.code === 8 && !isExplicitAny(sourceFile, diagnostic.start, diagnostic.length)) {
-                continue;
+            if (!reportImplicitAny) {
+                const isAnyUnknown = diagnostic.code === 8
+                    || /\(arkts-no-any-unknown\)\s*$/u.test(ts.flattenDiagnosticMessageText(diagnostic.messageText, " "));
+                if (isAnyUnknown && !isExplicitAny(sourceFile, diagnostic.start, diagnostic.length)) {
+                    continue;
+                }
             }
             push(diagnostic, severityOf(diagnostic));
         }
-    } catch {
-        return diagnostics;
+    } catch (error) {
+        // Let the worker report the failure so the server keeps the last good
+        // result instead of publishing an empty diagnostic list.
+        throw error;
     }
     return diagnostics;
 }

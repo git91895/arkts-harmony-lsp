@@ -225,4 +225,3 @@ function findMethodDefinition(name, documents) {
     }
     return null;
 }
-//# sourceMappingURL=call-hierarchy.js.map

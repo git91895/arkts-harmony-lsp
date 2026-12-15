@@ -1,102 +1,164 @@
-import { readFileSync } from "node:fs";
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { componentAttributeCompletions, componentSignatureHelp, listSdkModuleSpecifiers, sdkDefinitionForDocument, sdkHoverForDocument } from "../dist/sdk-resolver.js";
-import { listExportNames, listOhpmSpecifiers, unresolvedImportDiagnostics } from "../dist/harmony-project.js";
-import { qualifiedCompletions, qualifiedDefinition, refineSdkLocation, sdkCallSignature } from "../dist/sdk-symbols.js";
 
-const indexPath = "/Users/ext.liliuqi1/untitled1/ohos/entry/src/main/ets/pages/Index.ets";
-const text = readFileSync(indexPath, "utf8");
-const uri = pathToFileURL(indexPath).toString();
+// End-to-end smoke test: starts the real LSP process over stdio, opens a file,
+// waits for diagnostics, and shuts the server down. The compiler and Code
+// Linter are disabled so this runs on a clean machine without DevEco Studio.
 
-function at(source, needle) {
-    const offset = source.indexOf(needle);
-    if (offset < 0) {
-        throw new Error(`missing ${needle}`);
+const root = mkdtempSync(join(tmpdir(), "arkts-lsp-smoke-"));
+const pages = join(root, "entry/src/main/ets/pages");
+mkdirSync(pages, { recursive: true });
+writeFileSync(join(root, "build-profile.json5"), "{}");
+writeFileSync(join(root, "oh-package.json5"), "{}");
+writeFileSync(join(pages, "Index.ets"), "function helper(): void {\n  var value = 1;\n}\n");
+const source = "function helper(): void {\n  var value = 1;\n}\n";
+const uri = pathToFileURL(join(pages, "Index.ets")).toString();
+const cliPath = fileURLToPath(new URL("../bin/cli.js", import.meta.url));
+
+const server = spawn(process.execPath, [cliPath, "--stdio"], { stdio: ["pipe", "pipe", "pipe"] });
+server.stderr.on("data", (chunk) => process.stderr.write(chunk));
+
+let buffer = Buffer.alloc(0);
+let initialized = false;
+let diagnosticsReceived = false;
+const requests = new Map();
+let nextRequestId = 1;
+
+const timeout = setTimeout(() => {
+    console.error("smoke failed: timed out waiting for the language server");
+    server.kill("SIGKILL");
+    process.exit(1);
+}, 15_000);
+
+function send(message) {
+    const payload = JSON.stringify(message);
+    server.stdin.write(`Content-Length: ${Buffer.byteLength(payload)}\r\n\r\n${payload}`);
+}
+
+function request(method, params) {
+    const id = nextRequestId;
+    nextRequestId += 1;
+    return new Promise((resolve) => {
+        requests.set(id, resolve);
+        send({ jsonrpc: "2.0", id, method, params });
+    });
+}
+
+function finish(code, error) {
+    clearTimeout(timeout);
+    if (error) {
+        console.error(`smoke failed: ${error instanceof Error ? error.message : String(error)}`);
     }
-    const line = source.slice(0, offset).split(/\n/u).length - 1;
-    const character = offset - source.lastIndexOf("\n", offset - 1) - 1;
-    return { line, character: character + Math.floor(needle.length / 2) };
+    server.kill("SIGKILL");
+    rmSync(root, { recursive: true, force: true });
+    process.exit(code);
 }
 
-const flutter = sdkDefinitionForDocument(text, at(text, "FlutterPage"), uri);
-if (!flutter?.uri?.includes("FlutterPage.ets")) {
-    throw new Error(`FlutterPage did not resolve: ${JSON.stringify(flutter)}`);
+function handleMessage(message) {
+    if (message.id !== undefined && message.method) {
+        // The server only sends requests when the client advertises capabilities
+        // (configuration, dynamic registration, etc.). Keep a benign fallback.
+        send({ jsonrpc: "2.0", id: message.id, result: null });
+        return;
+    }
+    if (message.id !== undefined) {
+        const resolve = requests.get(message.id);
+        if (resolve) {
+            requests.delete(message.id);
+            resolve(message);
+        }
+        return;
+    }
+    if (message.method === "textDocument/publishDiagnostics") {
+        if (message.params?.uri !== uri) {
+            return;
+        }
+        const diagnostics = message.params.diagnostics ?? [];
+        if (!diagnostics.some((item) => String(item.code ?? "").includes("arkts-no-var") || String(item.message ?? "").includes("arkts-no-var"))) {
+            return;
+        }
+        diagnosticsReceived = true;
+        void shutdown();
+    }
 }
-const common = sdkDefinitionForDocument(text, at(text, "@ohos.app.ability.common"), uri);
-if (!common?.uri?.includes("@ohos.app.ability.common")) {
-    throw new Error(`SDK import did not resolve: ${JSON.stringify(common)}`);
+
+async function shutdown() {
+    try {
+        const response = await request("shutdown", null);
+        assert.equal(response.error, undefined, `shutdown failed: ${JSON.stringify(response.error)}`);
+        send({ jsonrpc: "2.0", method: "exit" });
+        const exitCode = await new Promise((resolve) => {
+            server.once("exit", (code) => resolve(code));
+            setTimeout(() => resolve(null), 5_000);
+        });
+        assert.equal(exitCode, 0, `server exited with ${exitCode}`);
+        console.log("smoke ok: LSP initialize, didOpen diagnostics, shutdown");
+        finish(0);
+    } catch (error) {
+        finish(1, error);
+    }
 }
-const hover = sdkHoverForDocument(text, at(text, "FlutterPage"), uri);
-if (!hover?.contents?.value?.includes("struct FlutterPage")) {
-    throw new Error(`hover missing struct: ${JSON.stringify(hover)}`);
-}
-const chain = 'Text("111").font';
-const attributes = componentAttributeCompletions(chain, { line: 0, character: chain.length });
-if (!attributes?.some((item) => item.label === "fontSize")) {
-    throw new Error("fontSize missing from Text() completion");
-}
-const signature = componentSignatureHelp('Text("111").fontSize(', { line: 0, character: 'Text("111").fontSize('.length });
-if (!signature?.signatures?.[0]?.label?.includes("fontSize")) {
-    throw new Error(`signature missing: ${JSON.stringify(signature)}`);
-}
-const modules = listSdkModuleSpecifiers();
-if (!modules.includes("@ohos.app.ability.common") || !modules.includes("@kit.ArkUI")) {
-    throw new Error("SDK module list is incomplete");
-}
-const packages = listOhpmSpecifiers(indexPath);
-if (!packages.includes("@ohos/flutter_ohos")) {
-    throw new Error(`ohpm packages missing flutter: ${packages.join(",")}`);
-}
-const exports = listExportNames(fileURLToPath(flutter.uri));
-if (!exports.includes("FlutterPage")) {
-    throw new Error("FlutterPage export list failed");
-}
-const diagnostics = unresolvedImportDiagnostics("import missing from '@ohos.not_a_real_module_zzz';\n", () => false);
-if (diagnostics.length !== 1) {
-    throw new Error("unresolved import diagnostic missing");
-}
-const resolved = unresolvedImportDiagnostics(text, (specifier) => specifier.startsWith("@ohos"));
-if (resolved.length !== 0) {
-    throw new Error(`real imports were flagged: ${JSON.stringify(resolved)}`);
-}
-const ability = refineSdkLocation(sdkDefinitionForDocument(text, at(text, "UIAbilityContext"), uri));
-if (!ability?.uri?.endsWith("/application/UIAbilityContext.d.ts")) {
-    throw new Error(`UIAbilityContext alias was not followed: ${JSON.stringify(ability)}`);
-}
-const hub = qualifiedDefinition(text, at(text, "eventHub"), indexPath);
-if (!hub?.uri?.endsWith("/application/Context.d.ts")) {
-    throw new Error(`eventHub did not resolve: ${JSON.stringify(hub)}`);
-}
-function labels(source, needle) {
-    const offset = source.lastIndexOf(needle);
-    const line = source.slice(0, offset).split(/\n/u).length - 1;
-    const character = offset - source.lastIndexOf("\n", offset - 1) - 1 + needle.length;
-    return qualifiedCompletions(source, { line, character }, indexPath)?.map((item) => item.label) ?? [];
-}
-const contextMembers = labels(text, "this.context.");
-if (!contextMembers.includes("eventHub") || !contextMembers.includes("abilityInfo")) {
-    throw new Error(`context members missing: ${contextMembers.slice(0, 12).join(",")}`);
-}
-const commonMembers = labels("import common from '@ohos.app.ability.common'\ncommon.", "common.");
-if (!commonMembers.includes("UIAbilityContext")) {
-    throw new Error("common. completion missing UIAbilityContext");
-}
-const returned = labels("getContext(this).", "getContext(this).");
-if (!returned.includes("eventHub")) {
-    throw new Error(`getContext return members missing: ${returned.slice(0, 8).join(",")}`);
-}
-const ctorSource = "import { FlutterPage } from '@ohos/flutter_ohos'\nFlutterPage({ vi";
-const ctor = componentAttributeCompletions(ctorSource, { line: 1, character: "FlutterPage({ vi".length }, uri);
-if (!ctor?.some((item) => item.label === "viewId")) {
-    throw new Error(`FlutterPage fields missing: ${JSON.stringify(ctor)}`);
-}
-const callSignature = sdkCallSignature("getContext(", { line: 0, character: "getContext(".length }, indexPath);
-if (!callSignature?.signatures?.[0]?.label?.includes("getContext")) {
-    throw new Error(`getContext signature missing: ${JSON.stringify(callSignature)}`);
-}
-console.log("smoke ok", {
-    flutter: flutter.uri,
-    sdkModules: modules.length,
-    ohpm: packages,
-    fontSize: attributes.length,
+
+server.stdout.on("data", (chunk) => {
+    buffer = Buffer.concat([buffer, chunk]);
+    while (true) {
+        const headerEnd = buffer.indexOf("\r\n\r\n");
+        if (headerEnd < 0) {
+            return;
+        }
+        const match = /Content-Length:\s*(\d+)/iu.exec(buffer.subarray(0, headerEnd).toString());
+        if (!match) {
+            buffer = buffer.subarray(headerEnd + 4);
+            continue;
+        }
+        const length = Number(match[1]);
+        if (buffer.length < headerEnd + 4 + length) {
+            return;
+        }
+        const payload = buffer.subarray(headerEnd + 4, headerEnd + 4 + length).toString();
+        buffer = buffer.subarray(headerEnd + 4 + length);
+        try {
+            handleMessage(JSON.parse(payload));
+        } catch (error) {
+            finish(1, error);
+            return;
+        }
+    }
+});
+
+server.once("error", (error) => finish(1, error));
+server.once("exit", (code) => {
+    if (!diagnosticsReceived) {
+        finish(1, `server exited before publishing diagnostics (code ${code})`);
+    }
+});
+
+void request("initialize", {
+    processId: process.pid,
+    rootUri: pathToFileURL(root).toString(),
+    capabilities: {},
+    clientInfo: { name: "arkts-lsp-smoke" },
+    initializationOptions: {
+        arkts: {
+            compilerDiagnostics: true,
+            codeLinter: false,
+            projectDiagnostics: false,
+        },
+    },
+}).then((response) => {
+    if (response.error) {
+        finish(1, `initialize failed: ${JSON.stringify(response.error)}`);
+        return;
+    }
+    initialized = true;
+    send({ jsonrpc: "2.0", method: "initialized", params: {} });
+    send({
+        jsonrpc: "2.0",
+        method: "textDocument/didOpen",
+        params: { textDocument: { uri, languageId: "arkts", version: 1, text: source } },
+    });
 });

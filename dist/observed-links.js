@@ -62,4 +62,3 @@ function hasObservedDeclaration(document, typeName) {
     }
     return false;
 }
-//# sourceMappingURL=observed-links.js.map

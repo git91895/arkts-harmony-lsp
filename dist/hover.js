@@ -698,4 +698,3 @@ function buildDecoratedFieldHover(document, position) {
     }
     return null;
 }
-//# sourceMappingURL=hover.js.map

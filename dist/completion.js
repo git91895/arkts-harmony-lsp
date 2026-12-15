@@ -674,4 +674,3 @@ function isWithinNode(position, node) {
     }
     return true;
 }
-//# sourceMappingURL=completion.js.map

@@ -1,27 +1,10 @@
 import { existsSync, readFileSync, readdirSync } from "node:fs";
-import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { findExportedSymbol, resolveOhpmFile } from "./harmony-project.js";
+import { sdkRoot } from "./sdk-resolver.js";
 
 const EXTENSIONS = [".d.ts", ".d.ets", ".ts", ".ets"];
-const DEFAULT_SDK_ROOT = "/Applications/DevEco-Studio.app/Contents/sdk/default";
-
-function sdkRoot() {
-    const configured = process.env.OHOS_SDK_ROOT?.trim();
-    const candidates = [
-        configured,
-        DEFAULT_SDK_ROOT,
-        join(homedir(), "OpenHarmony/Sdk"),
-        join(homedir(), "Library/OpenHarmony/Sdk"),
-    ].filter(Boolean);
-    for (const candidate of candidates) {
-        if (existsSync(candidate)) {
-            return candidate;
-        }
-    }
-    return candidates[0] ?? "";
-}
 
 function resolveFlatSdk(specifier) {
     if (!specifier || specifier.startsWith(".") || specifier.includes("/") || !specifier.startsWith("@")) {

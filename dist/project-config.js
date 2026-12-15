@@ -101,3 +101,21 @@ export function compatibleSdkVersion(filePath) {
     const product = data?.app?.products?.[0];
     return sdkVersionOf(product?.compatibleSdkVersion ?? product?.targetSdkVersion);
 }
+
+function firstProduct(filePath) {
+    const profile = findBuildProfile(filePath);
+    if (!profile) {
+        return null;
+    }
+    return safeParse(profile)?.app?.products?.[0] ?? null;
+}
+
+export function arkTSVersion(filePath) {
+    const value = firstProduct(filePath)?.arkTSVersion;
+    return value === "1.0" || value === "1.1" ? value : null;
+}
+
+export function compatibleSdkVersionStage(filePath) {
+    const value = firstProduct(filePath)?.compatibleSdkVersionStage;
+    return typeof value === "string" && value.length > 0 ? value : null;
+}

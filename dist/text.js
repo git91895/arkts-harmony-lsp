@@ -235,30 +235,157 @@ export function getCallContextAtPosition(document, position) {
         end: { line: position.line + 1, character: 0 },
     });
     const beforeCursor = line.slice(0, Math.min(position.character, line.length));
-    let argumentIndex = 0;
-    let depth = 0;
-    let openParenIndex = -1;
-    for (let index = beforeCursor.length - 1; index >= 0; index -= 1) {
-        const char = beforeCursor[index];
-        if (char === ")") {
-            depth += 1;
-        }
-        else if (char === "(") {
-            if (depth === 0) {
-                openParenIndex = index;
-                break;
-            }
-            depth -= 1;
-        }
-        else if (char === "," && depth === 0) {
-            argumentIndex += 1;
+    const stack = [];
+    scanCode(beforeCursor, 0, stack, null);
+    let call = null;
+    for (let index = stack.length - 1; index >= 0; index -= 1) {
+        if (stack[index].type === "(") {
+            call = stack[index];
+            break;
         }
     }
-    if (openParenIndex < 0) {
+    if (!call) {
         return null;
     }
-    const calleeMatch = beforeCursor.slice(0, openParenIndex).match(/([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\s*$/u);
-    return calleeMatch ? { callee: calleeMatch[1], argumentIndex } : null;
+    const calleeMatch = beforeCursor.slice(0, call.index).match(/([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\s*$/u);
+    return calleeMatch ? { callee: calleeMatch[1], argumentIndex: call.commas } : null;
+}
+function scanCode(text, start, stack, stopSentinel) {
+    let index = start;
+    while (index < text.length) {
+        const char = text[index];
+        if (char === "'" || char === '"') {
+            index = skipStringLiteral(text, index) + 1;
+            continue;
+        }
+        if (char === "`") {
+            index = scanTemplate(text, index, stack);
+            continue;
+        }
+        if (char === "/" && text[index + 1] === "/") {
+            return text.length;
+        }
+        if (char === "/" && text[index + 1] === "*") {
+            const end = text.indexOf("*/", index + 2);
+            index = end < 0 ? text.length : end + 2;
+            continue;
+        }
+        if (char === "/" && canStartRegex(text, index)) {
+            index = skipRegexLiteral(text, index) + 1;
+            continue;
+        }
+        if (char === "(" || char === "{" || char === "[") {
+            stack.push({ type: char, index, commas: 0 });
+            index += 1;
+            continue;
+        }
+        if (char === ")" || char === "}" || char === "]") {
+            const expected = char === ")" ? "(" : char === "}" ? "{" : "[";
+            for (let depth = stack.length - 1; depth >= 0; depth -= 1) {
+                if (stack[depth].type === expected) {
+                    stack.length = depth;
+                    break;
+                }
+            }
+            if (stopSentinel && !stack.includes(stopSentinel)) {
+                return index + 1;
+            }
+            index += 1;
+            continue;
+        }
+        if (char === "," && stack.length > 0 && stack[stack.length - 1].type === "(") {
+            stack[stack.length - 1].commas += 1;
+        }
+        index += 1;
+    }
+    return index;
+}
+function scanTemplate(text, start, stack) {
+    let index = start + 1;
+    while (index < text.length) {
+        const char = text[index];
+        if (char === "\\") {
+            index += 2;
+            continue;
+        }
+        if (char === "`") {
+            return index + 1;
+        }
+        if (char === "$" && text[index + 1] === "{") {
+            const sentinel = { type: "{", index: index + 1, commas: 0 };
+            stack.push(sentinel);
+            index = scanCode(text, index + 2, stack, sentinel);
+            continue;
+        }
+        index += 1;
+    }
+    return index;
+}
+function skipStringLiteral(text, start) {
+    const quote = text[start];
+    let index = start + 1;
+    while (index < text.length) {
+        if (text[index] === "\\") {
+            index += 2;
+            continue;
+        }
+        if (text[index] === quote) {
+            return index;
+        }
+        index += 1;
+    }
+    return text.length;
+}
+function canStartRegex(text, index) {
+    let previous = index - 1;
+    while (previous >= 0 && /\s/u.test(text[previous])) {
+        previous -= 1;
+    }
+    if (previous < 0) {
+        return true;
+    }
+    const char = text[previous];
+    if ((char === "+" || char === "-") && previous > 0 && text[previous - 1] === char) {
+        return false;
+    }
+    if ("([{,;:=!&|?~+-*%^<>".includes(char)) {
+        return true;
+    }
+    if (/[\w$]/u.test(char) || char === ")" || char === "]" || char === "}") {
+        const word = /([A-Za-z_$][\w$]*)$/u.exec(text.slice(0, previous + 1));
+        return Boolean(word && ["return", "case", "throw", "typeof", "void", "delete", "in", "of", "new", "yield", "await", "do", "else"].includes(word[1]));
+    }
+    return false;
+}
+function skipRegexLiteral(text, start) {
+    let index = start + 1;
+    let inCharacterClass = false;
+    while (index < text.length) {
+        const char = text[index];
+        if (char === "\\") {
+            index += 2;
+            continue;
+        }
+        if (char === "[") {
+            inCharacterClass = true;
+            index += 1;
+            continue;
+        }
+        if (char === "]") {
+            inCharacterClass = false;
+            index += 1;
+            continue;
+        }
+        if (char === "/" && !inCharacterClass) {
+            index += 1;
+            while (index < text.length && /[a-z]/iu.test(text[index])) {
+                index += 1;
+            }
+            return index - 1;
+        }
+        index += 1;
+    }
+    return text.length;
 }
 export function collectWordLocations(document, word) {
     const pattern = new RegExp(`\\b${escapeRegExp(word)}\\b`, "gu");
@@ -323,4 +450,3 @@ function countUnescaped(text, quote) {
     }
     return count;
 }
-//# sourceMappingURL=text.js.map

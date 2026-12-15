@@ -218,4 +218,3 @@ function looksLikeNonCallPrefix(prefix) {
 function escapeRegExp(value) {
     return value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
 }
-//# sourceMappingURL=inlay-hint.js.map

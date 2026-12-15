@@ -98,4 +98,3 @@ export function collectAvailableComponentNames(document, projectDocuments, resol
     }
     return result;
 }
-//# sourceMappingURL=component-resolver.js.map

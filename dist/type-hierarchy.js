@@ -183,4 +183,3 @@ function findEnclosingStruct(tree, node) {
     }
     return null;
 }
-//# sourceMappingURL=type-hierarchy.js.map

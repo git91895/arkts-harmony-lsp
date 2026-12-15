@@ -129,4 +129,3 @@ function isEscaped(text, index) {
     }
     return backslashCount % 2 === 1;
 }
-//# sourceMappingURL=folding.js.map
