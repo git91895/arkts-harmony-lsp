@@ -1,43 +1,7 @@
 import { findNodesByType, parseArkTS } from "./parser.js";
+import { collectImportBindingsFromText, collectImportContextsFromText, namedImportContextAt } from "./imports.js";
 export function collectImportBindings(document) {
-    const bindings = [];
-    const lines = document.getText().split(/\r?\n/u);
-    for (let lineIndex = 0; lineIndex < lines.length; lineIndex += 1) {
-        const line = lines[lineIndex];
-        const match = line.match(/^\s*import\s*\{([^}]*)\}\s*from\s*["']([^"']+)["']/u);
-        if (!match || match.index === undefined) {
-            continue;
-        }
-        const specifier = match[2];
-        const clause = match[1];
-        const clauseOffset = line.indexOf(clause);
-        if (clauseOffset < 0) {
-            continue;
-        }
-        for (const entry of clause.split(",")) {
-            const rawPart = entry.trim();
-            if (!rawPart) {
-                continue;
-            }
-            const aliasMatch = rawPart.match(/^([A-Za-z_]\w*)\s+as\s+([A-Za-z_]\w*)$/u);
-            const importedName = aliasMatch ? aliasMatch[1] : rawPart;
-            const localName = aliasMatch ? aliasMatch[2] : rawPart;
-            const localNameOffset = line.indexOf(localName, clauseOffset);
-            if (localNameOffset < 0) {
-                continue;
-            }
-            bindings.push({
-                importedName,
-                localName,
-                specifier,
-                range: {
-                    start: { line: lineIndex, character: localNameOffset },
-                    end: { line: lineIndex, character: localNameOffset + localName.length },
-                },
-            });
-        }
-    }
-    return bindings;
+    return collectImportBindingsFromText(document.getText());
 }
 export function getWordAtPosition(document, position) {
     const line = document.getText({
@@ -73,56 +37,10 @@ export function getImportContextAtPosition(document, position) {
     return collectImportContexts(document).find((context) => isPositionWithinRange(position, context.range)) ?? null;
 }
 export function collectImportContexts(document) {
-    const contexts = [];
-    const lines = document.getText().split(/\r?\n/u);
-    for (let lineIndex = 0; lineIndex < lines.length; lineIndex += 1) {
-        const line = lines[lineIndex];
-        const importMatch = line.match(/^\s*import\s+.*?from\s+["']([^"']*)["']/u) ?? line.match(/^\s*import\s+["']([^"']*)["']/u);
-        if (!importMatch || importMatch.index === undefined) {
-            continue;
-        }
-        const specifier = importMatch[1];
-        const relativeStart = importMatch[0].lastIndexOf(specifier);
-        if (relativeStart < 0) {
-            continue;
-        }
-        const absoluteStart = importMatch.index + relativeStart;
-        contexts.push({
-            specifier,
-            range: {
-                start: { line: lineIndex, character: absoluteStart },
-                end: { line: lineIndex, character: absoluteStart + specifier.length },
-            },
-        });
-    }
-    return contexts;
+    return collectImportContextsFromText(document.getText());
 }
 export function getNamedImportContextAtPosition(document, position) {
-    const lines = document.getText().split(/\r?\n/u);
-    for (let lineIndex = 0; lineIndex < lines.length; lineIndex += 1) {
-        const line = lines[lineIndex];
-        const match = line.match(/^\s*import\s*\{([^}]*)\}\s*from\s*["']([^"']+)["']/u);
-        if (!match || match.index === undefined || position.line !== lineIndex) {
-            continue;
-        }
-        const clauseStart = line.indexOf("{");
-        const clauseEnd = line.indexOf("}", clauseStart + 1);
-        if (clauseStart < 0 || clauseEnd < 0) {
-            continue;
-        }
-        if (position.character <= clauseStart || position.character > clauseEnd) {
-            continue;
-        }
-        return {
-            specifier: match[2],
-            importedPrefix: deriveNamedImportPrefix(match[1], position.character - clauseStart - 1),
-            range: {
-                start: { line: lineIndex, character: clauseStart + 1 },
-                end: { line: lineIndex, character: clauseEnd },
-            },
-        };
-    }
-    return null;
+    return namedImportContextAt(document.getText(), position);
 }
 export function getMemberAccessContextAtPosition(document, position) {
     const line = document.getText({

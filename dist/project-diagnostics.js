@@ -1,33 +1,26 @@
-import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { readFileSync, readdirSync } from "node:fs";
+import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { TextDocument } from "vscode-languageserver-textdocument";
-import { collectArkTSDiagnostics } from "./arkts-diagnostics.js";
+import { collectArkTSDiagnostics, collectArkUIStructureDiagnostics } from "./arkts-diagnostics.js";
 import { collectResourceDiagnostics } from "./resource-diagnostics.js";
 import { collectPageDiagnostics } from "./page-diagnostics.js";
 import { collectUnusedImportDiagnostics } from "./unused-diagnostics.js";
 import { collectComponentArgumentDiagnostics } from "./component-args-diagnostics.js";
 import { collectPageRouteDiagnostics } from "./page-route-diagnostics.js";
 import { collectApiVersionDiagnostics } from "./api-version-diagnostics.js";
+import { collectTypeDiagnostics } from "./type-diagnostics.js";
+import { compilerAvailable, usingBundledCompiler } from "./arkts-compiler.js";
+import { requestCompilerDiagnostics } from "./compiler-client.js";
+import { findHarmonyProjectRoot } from "./project.js";
+import { resolveOhpmFile, unresolvedImportDiagnostics } from "./harmony-project.js";
+import { resolveSdkFile } from "./sdk-resolver.js";
 
-// Diagnostics for files that are not open in the editor. Only the analyses that
-// do not need a full TypeScript program run here; the compiler stays per-document.
-
-const ROOT_MARKERS = ["build-profile.json5", "oh-package.json5"];
+// Closed files use the same official compiler rules as open files when the
+// compiler is available. Lightweight ArkTS checks remain the fallback.
 
 export function findProjectRoot(startPath) {
-    let current = startPath;
-    for (let depth = 0; depth < 12; depth += 1) {
-        if (ROOT_MARKERS.some((marker) => existsSync(join(current, marker)))) {
-            return current;
-        }
-        const parent = dirname(current);
-        if (parent === current) {
-            break;
-        }
-        current = parent;
-    }
-    return null;
+    return findHarmonyProjectRoot(startPath);
 }
 
 export function listProjectSources(root, limit = 400) {
@@ -60,7 +53,22 @@ export function listProjectSources(root, limit = 400) {
     return files;
 }
 
-export function collectProjectFileDiagnostics(filePath, maxProblems = 100) {
+function compilerUsableFor(filePath, text, options = {}) {
+    return options.compilerDiagnostics !== false
+        && compilerAvailable()
+        && /\.(ets|ts)$/u.test(filePath)
+        && text.length <= 400_000;
+}
+
+function collectSafe(collect, document, maxProblems) {
+    try {
+        return collect(document, maxProblems);
+    } catch {
+        return [];
+    }
+}
+
+export async function collectProjectFileDiagnostics(filePath, maxProblems = 100, options = {}) {
     let text;
     try {
         text = readFileSync(filePath, "utf8");
@@ -69,20 +77,46 @@ export function collectProjectFileDiagnostics(filePath, maxProblems = 100) {
     }
     const uri = pathToFileURL(filePath).toString();
     const document = TextDocument.create(uri, "arkts", 1, text);
+    const compilerUsable = compilerUsableFor(filePath, text, options);
     const diagnostics = [];
+    diagnostics.push(...unresolvedImportDiagnostics(text, (specifier) => Boolean(resolveSdkFile(specifier) || resolveOhpmFile(filePath, specifier))));
+    diagnostics.push(...collectSafe(collectPageDiagnostics, document, maxProblems)
+        .filter((item) => !compilerUsable || !String(item.message).startsWith("语法错误"))
+        .map(({ severity, source, message, range }) => ({ severity, source, message, range })));
+    if (compilerUsable) {
+        diagnostics.push(...collectSafe(collectArkUIStructureDiagnostics, document, maxProblems));
+        if (usingBundledCompiler()) {
+            diagnostics.push(...collectSafe(collectTypeDiagnostics, document, maxProblems));
+        }
+    } else {
+        diagnostics.push(...collectSafe(collectArkTSDiagnostics, document, maxProblems));
+        diagnostics.push(...collectSafe(collectTypeDiagnostics, document, maxProblems));
+    }
     for (const collect of [
-        collectArkTSDiagnostics,
         collectResourceDiagnostics,
-        collectPageDiagnostics,
         collectUnusedImportDiagnostics,
         collectComponentArgumentDiagnostics,
         collectPageRouteDiagnostics,
         collectApiVersionDiagnostics,
     ]) {
-        try {
-            diagnostics.push(...collect(document, maxProblems));
-        } catch {
-            continue;
+        diagnostics.push(...collectSafe(collect, document, maxProblems));
+    }
+    if (compilerUsable) {
+        let failed = false;
+        const compiled = await requestCompilerDiagnostics(document, {
+            maxProblems,
+            projectProgram: options.projectProgram !== false,
+            ignoredCodes: options.ignoredCodes,
+            reportImplicitAny: options.reportImplicitAny === true,
+            onFailure: () => {
+                failed = true;
+            },
+        });
+        if (failed) {
+            diagnostics.push(...collectSafe(collectArkTSDiagnostics, document, maxProblems));
+            diagnostics.push(...collectSafe(collectTypeDiagnostics, document, maxProblems));
+        } else {
+            diagnostics.push(...compiled);
         }
     }
     return diagnostics.slice(0, maxProblems);
@@ -99,9 +133,10 @@ export async function collectProjectDiagnostics(root, options = {}) {
         if (openUris.has(uri)) {
             continue;
         }
-        const diagnostics = collectProjectFileDiagnostics(filePath, options.maxProblems ?? 100);
+        const diagnostics = await collectProjectFileDiagnostics(filePath, options.maxProblems ?? 100, options);
         onFile(uri, diagnostics);
         checked += 1;
+        options.onProgress?.(checked, files.length);
         if (checked % 10 === 0) {
             await new Promise((resolve) => setImmediate(resolve));
         }

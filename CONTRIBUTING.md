@@ -15,9 +15,10 @@ Thanks for improving `arkts-harmony-lsp`.
 ## Tests
 
 ```bash
-npm test                 # 15 unit/rule checks, no SDK required
-npm run test:sdk         # 6 SDK checks; prints SKIP when no SDK is found
+npm test                 # unit/rule checks, no SDK required
+npm run test:sdk         # 7 SDK checks; prints SKIP when no SDK is found
 npm run smoke            # starts the real LSP process, no SDK required
+npm run smoke:prebuild   # loads the tree-sitter-arkts prebuild for this platform
 npm run test:lsp         # settings-change and watched-file LSP paths
 npm run test:compiler    # compiler worker, local SDK or bundled ohos-typescript
 npm run test:compiler:bundled  # force the bundled compiler

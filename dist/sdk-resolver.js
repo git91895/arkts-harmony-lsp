@@ -1,10 +1,10 @@
 import { existsSync, readFileSync, readdirSync } from "node:fs";
-import { homedir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { findExportedSymbol, resolveOhpmFile } from "./harmony-project.js";
+import { sdkRootCandidates as discoverSdkRootCandidates } from "./deveco-paths.js";
+import { positionAt, scanImports } from "./imports.js";
 
-const DEFAULT_SDK_ROOT = "/Applications/DevEco-Studio.app/Contents/sdk/default";
 const EXTENSIONS = [".d.ts", ".d.ets", ".ts", ".ets"];
 
 function hasEts(dir) {
@@ -38,27 +38,8 @@ export function normalizeSdkRoot(candidate) {
     return null;
 }
 
-function defaultSdkRoots() {
-    const roots = [];
-    if (process.platform === "win32") {
-        for (const base of [process.env.ProgramFiles, process.env["ProgramFiles(x86)"], process.env.LOCALAPPDATA]) {
-            if (base) {
-                roots.push(join(base, "Huawei/DevEco Studio/sdk/default"));
-                roots.push(join(base, "Huawei/DevEco Studio/sdk"));
-            }
-        }
-        roots.push(join(homedir(), "AppData/Local/Huawei/DevEco Studio/sdk/default"));
-    } else if (process.platform === "darwin") {
-        roots.push(DEFAULT_SDK_ROOT);
-        roots.push(join(homedir(), "Library/OpenHarmony/Sdk"));
-    }
-    roots.push(join(homedir(), "OpenHarmony/Sdk"));
-    return roots;
-}
-
 export function sdkRootCandidates() {
-    const configured = process.env.OHOS_SDK_ROOT?.trim();
-    return [configured, ...defaultSdkRoots()].filter((candidate) => Boolean(candidate));
+    return discoverSdkRootCandidates();
 }
 
 export function sdkRoot() {
@@ -181,62 +162,26 @@ function followImport(file, importedName) {
 
 function importsIn(text) {
     const found = [];
-    const lines = text.split(/\r?\n/u);
-    for (let lineIndex = 0; lineIndex < lines.length; lineIndex += 1) {
-        const line = lines[lineIndex];
-        const named = line.match(/^\s*import\s+(?:type\s+)?\{([^}]*)\}\s*from\s*["']([^"']+)["']/u);
-        if (named) {
-            const clauseOffset = line.indexOf(named[1]);
-            for (const entry of named[1].split(",")) {
-                const part = entry.trim();
-                if (!part) {
-                    continue;
-                }
-                const alias = part.match(/^([A-Za-z_]\w*)\s+as\s+([A-Za-z_]\w*)$/u);
-                const importedName = alias ? alias[1] : part;
-                const localName = alias ? alias[2] : part;
-                const needle = alias ? ` as ${localName}` : localName;
-                const at = line.indexOf(needle, clauseOffset);
-                if (at < 0) {
-                    continue;
-                }
-                const localOffset = at + (alias ? 4 : 0);
-                found.push({
-                    importedName,
-                    localName,
-                    specifier: named[2],
-                    line: lineIndex,
-                    start: localOffset,
-                    end: localOffset + localName.length,
-                });
-            }
-        }
-        const def = line.match(/^\s*import\s+(?:type\s+)?([A-Za-z_]\w*)\s+from\s*["']([^"']+)["']/u);
-        if (def) {
-            const localOffset = line.indexOf(def[1]);
+    for (const statement of scanImports(text)) {
+        for (const binding of statement.bindings) {
+            const start = positionAt(text, binding.start);
             found.push({
-                importedName: def[1],
-                localName: def[1],
-                specifier: def[2],
-                line: lineIndex,
-                start: localOffset,
-                end: localOffset + def[1].length,
+                importedName: binding.importedName,
+                localName: binding.localName,
+                specifier: statement.specifier,
+                line: start.line,
+                start: start.character,
+                end: start.character + binding.localName.length,
             });
         }
-        const spec = line.match(/from\s*["']([^"']+)["']/u) ?? line.match(/^\s*import\s*["']([^"']+)["']/u);
-        if (spec && spec.index !== undefined) {
-            const specifier = spec[1];
-            const start = line.indexOf(specifier, spec.index);
-            if (start >= 0) {
-                found.push({
-                    specifierOnly: true,
-                    specifier,
-                    line: lineIndex,
-                    start,
-                    end: start + specifier.length,
-                });
-            }
-        }
+        const specifier = positionAt(text, statement.specifierStart);
+        found.push({
+            specifierOnly: true,
+            specifier: statement.specifier,
+            line: specifier.line,
+            start: specifier.character,
+            end: specifier.character + statement.specifier.length,
+        });
     }
     return found;
 }

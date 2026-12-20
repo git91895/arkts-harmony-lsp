@@ -46,6 +46,35 @@ function structMessages(compatible) {
 assert.deepEqual(structMessages("6.0.2(22)"), []);
 assert.deepEqual(structMessages("3.0.0(8)"), ["'this.getUniqueId' requires API 12, but compatibleSdkVersion is 8."]);
 
+// Local fields and methods must not inherit an SDK attribute `@since`.
+const localCountSource = `export class StatInfo {
+  private count: number = 0;
+  getCount(): number { return this.count; }
+  setCount(count: number): void { this.count = count; }
+}
+`;
+const localCountFile = join(pages, "LocalCount.ets");
+writeFileSync(localCountFile, localCountSource);
+writeFileSync(join(root, "build-profile.json5"), JSON.stringify({ app: { products: [{ name: "default", compatibleSdkVersion: "5.0.0(12)" }] } }));
+assert.deepEqual(
+    collectApiVersionDiagnostics(TextDocument.create("file://" + localCountFile, "arkts", 1, localCountSource)).map((item) => item.message),
+    [],
+);
+
+const localMethodSource = `@Component
+struct Page {
+  count(): void {}
+  build() {
+    this.count();
+  }
+}
+`;
+writeFileSync(join(pages, "LocalMethod.ets"), localMethodSource);
+assert.deepEqual(
+    collectApiVersionDiagnostics(TextDocument.create("file://" + join(pages, "LocalMethod.ets"), "arkts", 1, localMethodSource)).map((item) => item.message),
+    [],
+);
+
 // Permissions declared in module.json5.
 const mainDir = join(root, "entry/src/main");
 writeFileSync(join(mainDir, "module.json5"), JSON.stringify({ module: { name: "entry", requestPermissions: [] } }));

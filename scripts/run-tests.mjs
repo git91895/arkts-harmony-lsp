@@ -8,6 +8,7 @@ const groups = {
         "resource-check.mjs",
         "route-check.mjs",
         "unused-check.mjs",
+        "json5-check.mjs",
         "config-check.mjs",
         "code-actions-check.mjs",
         "codelinter-cache-check.mjs",
@@ -15,9 +16,14 @@ const groups = {
         "project-check.mjs",
         "perf-check.mjs",
         "sdk-root-check.mjs",
+        "deveco-paths-check.mjs",
+        "dependency-map-check.mjs",
+        "progress-check.mjs",
+        "lsp-features-check.mjs",
         "security-check.mjs",
         "text-check.mjs",
         "type-check.mjs",
+        "outline-check.mjs",
     ],
     sdk: [
         "apiversion-check.mjs",
@@ -26,6 +32,7 @@ const groups = {
         "completion-check.mjs",
         "hover-check.mjs",
         "page-diagnostics.mjs",
+        "closed-diagnostics-check.mjs",
     ],
 };
 

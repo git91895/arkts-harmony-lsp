@@ -1,35 +1,66 @@
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { collectImportBindings } from "./text.js";
 import { getStructDeclarations, getV2ComponentInfo, parseArkTS } from "./parser.js";
-import { resolveRelativeModule } from "./project.js";
+import { loadDocumentFromUri, resolveImportedDocument } from "./project.js";
+import { findExportedSymbol } from "./harmony-project.js";
 // ─── Main Resolver ─────────────────────────────────────────────────────────
 /**
  * Resolve all imported component structs for a given document.
  * Collects import bindings → resolves specifier → checks if imported name
  * is a @Component/@ComponentV2 struct in the target document.
  */
-export function resolveImportedComponents(document, projectDocuments, resolveModule = resolveRelativeModule) {
+export function resolveImportedComponents(document, projectDocuments, resolveModule = resolveImportedDocument) {
     const results = [];
     const bindings = collectImportBindings(document);
     for (const binding of bindings) {
-        const targetDoc = resolveModule(document.uri, binding.specifier, projectDocuments);
-        if (!targetDoc) {
-            continue;
-        }
-        const component = findComponentInDocument(targetDoc, binding.importedName);
-        if (!component) {
+        const resolved = resolveComponentTarget(document, binding, projectDocuments, resolveModule);
+        if (!resolved) {
             continue;
         }
         results.push({
             localName: binding.localName,
             importedName: binding.importedName,
-            structName: component.name,
-            isV2: component.isV2,
-            decorators: component.decorators,
-            targetUri: targetDoc.uri,
-            targetLine: component.line,
+            structName: resolved.component.name,
+            isV2: resolved.component.isV2,
+            decorators: resolved.component.decorators,
+            targetUri: resolved.document.uri,
+            targetLine: resolved.component.line,
         });
     }
     return results;
+}
+
+function resolveComponentTarget(document, binding, projectDocuments, resolveModule) {
+    const targetDoc = resolveModule(document.uri, binding.specifier, projectDocuments);
+    if (!targetDoc) {
+        return null;
+    }
+    const direct = findComponentInDocument(targetDoc, binding.importedName);
+    if (direct) {
+        return { document: targetDoc, component: direct };
+    }
+    const exported = followExportedDocument(targetDoc, binding.importedName, projectDocuments);
+    if (!exported) {
+        return null;
+    }
+    const component = findComponentInDocument(exported, binding.importedName);
+    return component ? { document: exported, component } : null;
+}
+
+function followExportedDocument(targetDoc, name, projectDocuments) {
+    if (!targetDoc.uri.startsWith("file://") || !name) {
+        return null;
+    }
+    let hit = null;
+    try {
+        hit = findExportedSymbol(fileURLToPath(targetDoc.uri), name);
+    } catch {
+        return null;
+    }
+    if (!hit?.file) {
+        return null;
+    }
+    return loadDocumentFromUri(pathToFileURL(hit.file).toString(), projectDocuments);
 }
 /**
  * Find a specific @Component/@ComponentV2 struct by name in a document.
@@ -68,7 +99,7 @@ export function lookupImportedComponent(localName, importedComponents) {
  * Collect all component names available in a document's scope.
  * Combines locally-defined components with imported ones.
  */
-export function collectAvailableComponentNames(document, projectDocuments, resolveModule = resolveRelativeModule) {
+export function collectAvailableComponentNames(document, projectDocuments, resolveModule = resolveImportedDocument) {
     const result = [];
     // Local components
     const tree = parseArkTS(document);

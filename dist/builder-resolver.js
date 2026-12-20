@@ -1,35 +1,62 @@
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { collectImportBindings } from "./text.js";
 import { getBuilderFunctions, parseArkTS } from "./parser.js";
-import { resolveRelativeModule } from "./project.js";
+import { loadDocumentFromUri, resolveImportedDocument } from "./project.js";
+import { findExportedSymbol } from "./harmony-project.js";
 // ─── Main Resolver ─────────────────────────────────────────────────────────
 /**
  * Resolve all imported @Builder functions for a given document.
  * Collects import bindings → resolves specifier → checks if imported name
  * is a @Builder function in the target document.
  */
-export function resolveImportedBuilders(document, projectDocuments, resolveModule = resolveRelativeModule) {
+export function resolveImportedBuilders(document, projectDocuments, resolveModule = resolveImportedDocument) {
     const results = [];
     const bindings = collectImportBindings(document);
     for (const binding of bindings) {
-        const targetDoc = resolveModule(document.uri, binding.specifier, projectDocuments);
-        if (!targetDoc) {
-            continue;
-        }
-        const builder = findBuilderInDocument(targetDoc, binding.importedName);
-        if (!builder) {
+        const resolved = resolveBuilderTarget(document, binding, projectDocuments, resolveModule);
+        if (!resolved) {
             continue;
         }
         results.push({
             localName: binding.localName,
             importedName: binding.importedName,
-            structName: builder.structName,
-            isGlobal: builder.isGlobal,
-            targetUri: targetDoc.uri,
-            targetLine: builder.line,
-            parameters: builder.parameters,
+            structName: resolved.builder.structName,
+            isGlobal: resolved.builder.isGlobal,
+            targetUri: resolved.document.uri,
+            targetLine: resolved.builder.line,
+            parameters: resolved.builder.parameters,
         });
     }
     return results;
+}
+
+function resolveBuilderTarget(document, binding, projectDocuments, resolveModule) {
+    const targetDoc = resolveModule(document.uri, binding.specifier, projectDocuments);
+    if (!targetDoc) {
+        return null;
+    }
+    const direct = findBuilderInDocument(targetDoc, binding.importedName);
+    if (direct) {
+        return { document: targetDoc, builder: direct };
+    }
+    if (!targetDoc.uri.startsWith("file://")) {
+        return null;
+    }
+    let hit = null;
+    try {
+        hit = findExportedSymbol(fileURLToPath(targetDoc.uri), binding.importedName);
+    } catch {
+        return null;
+    }
+    if (!hit?.file) {
+        return null;
+    }
+    const exported = loadDocumentFromUri(pathToFileURL(hit.file).toString(), projectDocuments);
+    if (!exported) {
+        return null;
+    }
+    const builder = findBuilderInDocument(exported, binding.importedName);
+    return builder ? { document: exported, builder } : null;
 }
 /**
  * Find a specific @Builder function by name in a document.

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { TextDocument } from "vscode-languageserver-textdocument";
@@ -34,6 +34,18 @@ const good = `{
 }
 `;
 assert.deepEqual(check("module.json5", good), []);
+assert.deepEqual(check("module.json5", `{
+  "module": {
+    // comment
+    "name": "entry",
+    "type": "entry",
+    "mainElement": "EntryAbility",
+    "pages": "$profile:main_pages",
+    "abilities": [
+      { "name": "EntryAbility", "srcEntry": "./ets/entryability/EntryAbility.ets", "label": "$string:label" },
+    ],
+  },
+}`), []);
 
 assert.deepEqual(check("module.json5", good.replace("./ets/entryability/EntryAbility.ets", "./ets/entryability/Missing.ets")),
     ["srcEntry not found: ./ets/entryability/Missing.ets"]);
@@ -66,5 +78,81 @@ assert.deepEqual(collectProjectConfigDiagnostics(TextDocument.create("file://" +
   "app": { "bundleName": "com.example.demo", "versionCode": 1, "label": "$string:app_name" }
 }
 `)).map((item) => item.message), []);
+
+const ohPackage = join(root, "oh-package.json5");
+writeFileSync(ohPackage, `{
+  "name": "demo",
+  "dependencies": {
+    "ghost": "1.0.0",
+    "local": "file:./missing-lib"
+  }
+}
+`);
+const ohMessages = collectProjectConfigDiagnostics(
+    TextDocument.create("file://" + ohPackage, "json5", 1, `{
+  "name": "demo",
+  "dependencies": {
+    "ghost": "1.0.0",
+    "local": "file:./missing-lib"
+  }
+}
+`),
+).map((item) => item.message);
+assert.ok(ohMessages.some((message) => message.includes("ghost") && message.includes("oh_modules")));
+assert.ok(ohMessages.some((message) => message.includes("file:./missing-lib")));
+
+const urlPackage = join(root, "url-oh-package.json5");
+writeFileSync(urlPackage, `{
+  "name": "demo",
+  "homepage": "https://example.com/docs",
+  "dependencies": {}
+}
+`);
+assert.deepEqual(collectProjectConfigDiagnostics(
+    TextDocument.create("file://" + urlPackage, "json5", 1, readFileSync(urlPackage, "utf8")),
+).map((item) => item.message), []);
+
+const vendorDir = join(root, "oh_modules/@ohos/hypium");
+mkdirSync(vendorDir, { recursive: true });
+const vendorPackage = join(vendorDir, "oh-package.json5");
+writeFileSync(vendorPackage, `{
+  "name": "@ohos/hypium",
+  "repository": "https://gitee.com/openharmony/testfwk_arkxtest",
+  "dependencies": { "missing": "1.0.0" }
+}
+`);
+assert.deepEqual(collectProjectConfigDiagnostics(
+    TextDocument.create("file://" + vendorPackage, "json5", 1, readFileSync(vendorPackage, "utf8")),
+).map((item) => item.message), []);
+
+const generatedDir = join(root, ".hvigor/dependencyMap");
+mkdirSync(generatedDir, { recursive: true });
+const generatedPackage = join(generatedDir, "oh-package.json5");
+writeFileSync(generatedPackage, `{
+  "name": "demo",
+  "dependencies": { "gfalibrary": "file:./har/gfalibrary.har" }
+}
+`);
+assert.deepEqual(collectProjectConfigDiagnostics(
+    TextDocument.create("file://" + generatedPackage, "json5", 1, readFileSync(generatedPackage, "utf8")),
+).map((item) => item.message), []);
+
+const hvigorConfig = join(root, "hvigor/hvigor-config.json5");
+mkdirSync(join(root, "hvigor"), { recursive: true });
+writeFileSync(hvigorConfig, `{
+  "modelVersion": "6.0.2",
+  "execution": {
+    // keep comments
+    "daemon": true,
+  },
+}
+`);
+assert.deepEqual(collectProjectConfigDiagnostics(
+    TextDocument.create("file://" + hvigorConfig, "json5", 1, readFileSync(hvigorConfig, "utf8")),
+).map((item) => item.message), []);
+writeFileSync(hvigorConfig, "{");
+assert.equal(collectProjectConfigDiagnostics(
+    TextDocument.create("file://" + hvigorConfig, "json5", 1, readFileSync(hvigorConfig, "utf8")),
+)[0]?.code, "config-syntax");
 
 console.log("config checks passed");

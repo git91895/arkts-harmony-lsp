@@ -1,33 +1,38 @@
 #!/usr/bin/env node
 import { createConnection, DidChangeConfigurationNotification, DidChangeWatchedFilesNotification, ProposedFeatures, } from "vscode-languageserver/node.js";
 import { existsSync, readFileSync } from "node:fs";
-import { fileURLToPath } from "node:url";
+import { basename } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { TextDocument } from "vscode-languageserver-textdocument";
 import { TextDocuments } from "vscode-languageserver";
-import { buildCodeLenses, buildFoldingRanges, buildImportCompletionItems, buildClassMemberCompletionItems, buildLinkedRenameEdit, buildLinkedHover, buildNamedImportCompletionItems, buildInlayHints, buildSignatureHelp, buildSelectionRangeResponse, buildCompletionItems, buildChainedCallCompletionItems, buildCodeActions, buildRenameEdit, buildSemanticTokens, collectDiagnostics, collectDocumentSymbols, collectHierarchicalDocumentSymbols, collectRelativeImportDocumentLinks, collectExportedSymbolLocations, collectWorkspaceSymbols, findDefinitions, findDocumentHighlights, findLinkedReferences, findReferencesWithOptions, getImportBindingAtPosition, getImportContextAtPosition, getEnclosingTypeContextAtPosition, getMemberAccessContextAtPosition, getNamedImportContextAtPosition, prepareCallHierarchy, incomingCalls, outgoingCalls, prepareTypeHierarchy, supertypes, subtypes, } from "./core.js";
-import { buildProjectContext, collectWorkspaceProjectContexts, listRelativeModuleSpecifiers, loadDocumentFromUri, openCompilerDependents, resolveRelativeModule, invalidateProjectContextCache, } from "./project.js";
-import { sdkDefinitionForDocument, componentAttributeCompletions, sdkHoverForDocument, componentSignatureHelp, listSdkModuleSpecifiers, clearSdkCaches, resolveSdkFile, } from "./sdk-resolver.js";
-import { importSpecifierPrefix, listExportNames, listOhpmSpecifiers, resolveOhpmFile, unresolvedImportDiagnostics, } from "./harmony-project.js";
+import { buildCodeLenses, buildFoldingRanges, buildImportCompletionItems, buildClassMemberCompletionItems, buildLinkedRenameEdit, buildLinkedHover, buildNamedImportCompletionItems, buildInlayHints, buildSignatureHelp, buildSelectionRangeResponse, buildCompletionItems, buildChainedCallCompletionItems, buildCodeActions, buildRenameEdit, buildSemanticTokens, collectDiagnostics, collectDocumentSymbols, collectHierarchicalDocumentSymbols, collectRelativeImportDocumentLinks, collectExportedSymbolLocations, collectWorkspaceSymbols, findDefinitions, findDocumentHighlights, findLinkedReferences, findReferencesWithOptions, getImportBindingAtPosition, getImportContextAtPosition, getEnclosingTypeContextAtPosition, getMemberAccessContextAtPosition, getNamedImportContextAtPosition, prepareCallHierarchy, incomingCalls, outgoingCalls, prepareRename, prepareTypeHierarchy, resolveCompletionItem, supertypes, subtypes, } from "./core.js";
+import { buildProjectContext, collectWorkspaceProjectContexts, listRelativeModuleSpecifiers, loadDocumentFromUri, openCompilerDependents, resolveImportedDocument, invalidateProjectContextCache, } from "./project.js";
+import { sdkDefinitionForDocument, componentAttributeCompletions, sdkHoverForDocument, componentSignatureHelp, listSdkModuleSpecifiers, clearSdkCaches, resolveSdkFile, sdkRoot, normalizeSdkRoot, } from "./sdk-resolver.js";
+import { findExportedSymbol, importSpecifierPrefix, listExportNames, listOhpmSpecifiers, resolveOhpmFile, unresolvedImportDiagnostics, } from "./harmony-project.js";
 import { qualifiedCompletions, qualifiedDefinition, refineSdkLocation, sdkCallSignature, snippetForLocation, } from "./sdk-symbols.js";
 import { collectPageDiagnostics } from "./page-diagnostics.js";
 import { collectArkTSDiagnostics, collectArkUIStructureDiagnostics } from "./arkts-diagnostics.js";
 import { collectTypeDiagnostics } from "./type-diagnostics.js";
 import { compilerAvailable, setCompilerDocuments, usingBundledCompiler } from "./arkts-compiler.js";
 import { requestCompilerDiagnostics, stopCompilerWorker } from "./compiler-client.js";
-import { collectResourceDiagnostics, findResourceDefinition } from "./resource-diagnostics.js";
+import { buildResourceActions, buildResourceCompletionItems, collectResourceDiagnostics, findResourceDefinition } from "./resource-diagnostics.js";
 import { codeLinterAvailable, collectCodeLinterDiagnostics, clearCodeLinterCache } from "./code-linter.js";
 import { collectPageRouteDiagnostics } from "./page-route-diagnostics.js";
 import { collectUnusedImportDiagnostics } from "./unused-diagnostics.js";
 import { collectProjectConfigDiagnostics } from "./project-config-diagnostics.js";
 import { collectApiVersionDiagnostics } from "./api-version-diagnostics.js";
 import { collectComponentArgumentDiagnostics } from "./component-args-diagnostics.js";
-import { buildCreateMethodActions, buildMissingImportActions, buildOrganizeImportsAction, buildQuickFixActions, buildSuggestionActions } from "./code-actions.js";
+import { buildCreateMethodActions, buildMissingImportActions, buildOhPackageActions, buildOrganizeImportsAction, buildQuickFixActions, buildSuggestionActions } from "./code-actions.js";
 import { collectProjectDiagnostics, findProjectRoot } from "./project-diagnostics.js";
 import { findLocalDeclaration } from "./local-definition.js";
 import { buildServerCapabilities } from "./server-capabilities.js";
 import { formatArkTS, formatArkTSRange } from "./format.js";
 import { indexWorkspace, indexDocument, removeDocumentFromIndex } from "./workspace-indexer.js";
 import { clearParseCache } from "./parser.js";
+import { describeSdkSearch } from "./deveco-paths.js";
+import { clearDependencyMapCache, isDependencyMapPath, refreshDependencyMap } from "./dependency-map.js";
+import { isGeneratedOrVendorConfig } from "./project-config-diagnostics.js";
+import { withWorkDoneProgress } from "./progress.js";
 const defaultSettings = { maxNumberOfProblems: 100, formatWidth: 120, formatForceBraces: true, compilerDiagnostics: true, codeLinter: true, projectProgram: true, projectDiagnostics: true, projectDiagnosticsLimit: 400, compilerIgnoredCodes: [1219, 2307, 2348, 2688, 2693, 2792], compilerReportImplicitAny: false };
 const globalSettings = { ...defaultSettings };
 const connection = createConnection(ProposedFeatures.all, process.stdin, process.stdout);
@@ -55,6 +60,10 @@ connection.onInitialized(() => {
     if (count > 0) {
         connection.console.log(`arkts-lsp: indexed ${count} workspace documents`);
     }
+    void indexSdkModules();
+    if (workspaceRootUri?.startsWith("file://")) {
+        void refreshWorkspaceDependencyMap(fileURLToPath(workspaceRootUri));
+    }
     if (globalSettings.projectDiagnostics !== false) {
         setTimeout(() => {
             void runProjectDiagnostics();
@@ -65,8 +74,12 @@ connection.onInitialized(() => {
             watchers: [
                 { globPattern: "**/*.{ets,ts}" },
                 { globPattern: "**/oh-package.json5" },
+                { globPattern: "**/oh-package-lock.json5" },
                 { globPattern: "**/build-profile.json5" },
                 { globPattern: "**/code-linter.json5" },
+                { globPattern: "**/module.json5" },
+                { globPattern: "**/app.json5" },
+                { globPattern: "**/.hvigor/dependencyMap/**" },
             ],
         });
     }
@@ -75,10 +88,30 @@ connection.onDidChangeWatchedFiles((params) => {
     clearSdkCaches();
     clearCodeLinterCache();
     invalidateProjectContextCache();
+    clearDependencyMapCache();
     indexWorkspace(documents.all());
     const changes = params?.changes ?? [];
+    const dependencyGraphChanged = changes.some((change) => {
+        if (!change.uri?.startsWith("file://")) {
+            return /(?:^|\/)(?:oh-package(?:-lock)?|dependencyMap)\.json5$/u.test(change.uri)
+                || /\/\.hvigor\/dependencyMap\//u.test(change.uri);
+        }
+        try {
+            return isDependencyMapPath(fileURLToPath(change.uri));
+        } catch {
+            return false;
+        }
+    });
+    if (dependencyGraphChanged) {
+        const seed = changes.find((change) => change.uri?.startsWith("file://"))?.uri;
+        if (seed) {
+            void refreshWorkspaceDependencyMap(fileURLToPath(seed));
+        }
+        publishConfigDiagnostics(changes);
+    }
     const projectConfigChanged = changes.some((change) =>
-        /(?:^|\/)(?:build-profile|oh-package)\.json5$/u.test(change.uri));
+        /(?:^|\/)(?:build-profile|oh-package(?:-lock)?|module|app|dependencyMap)\.json5$/u.test(change.uri)
+        || /\/\.hvigor\/dependencyMap\//u.test(change.uri));
     const sourceChanges = changes.filter((change) => /\.(ets|ts)$/u.test(change.uri));
     if (projectConfigChanged) {
         // Keep the previous compiler diagnostics until the new run finishes.
@@ -134,6 +167,10 @@ connection.onDidChangeWatchedFiles((params) => {
 });
 documents.onDidOpen(({ document }) => {
     indexDocument(document);
+    if (document.uri.endsWith(".json5")) {
+        void validateTextDocument(document);
+        return;
+    }
     scheduleCompilerRun(document, 600);
     scheduleCodeLinterRun(document, 1500);
 });
@@ -193,7 +230,7 @@ connection.onHover(({ textDocument, position }) => {
         if (sdkHover) {
             return sdkHover;
         }
-        return buildLinkedHover(project.documents, document, position, (documentUri, specifier) => resolveRelativeModule(documentUri, specifier, project.documents));
+        return buildLinkedHover(project.documents, document, position, (documentUri, specifier) => resolveImportedDocument(documentUri, specifier, project.documents));
     }
     catch (err) {
         connection.console.error(`hover error: ${String(err)}`);
@@ -234,7 +271,7 @@ connection.onDefinition(({ textDocument, position }) => {
     }
     const importContext = getImportContextAtPosition(document, position);
     if (importContext) {
-        const target = resolveRelativeModule(textDocument.uri, importContext.specifier, project.documents);
+        const target = resolveImportedDocument(textDocument.uri, importContext.specifier, project.documents);
         if (target) {
             return [
                 {
@@ -249,11 +286,32 @@ connection.onDefinition(({ textDocument, position }) => {
     }
     const importBinding = getImportBindingAtPosition(document, position);
     if (importBinding) {
-        const target = resolveRelativeModule(textDocument.uri, importBinding.specifier, project.documents);
+        const target = resolveImportedDocument(textDocument.uri, importBinding.specifier, project.documents);
         if (target) {
             const exportedSymbols = collectExportedSymbolLocations(target).get(importBinding.importedName);
             if (exportedSymbols && exportedSymbols.length > 0) {
                 return exportedSymbols;
+            }
+            if (target.uri.startsWith("file://")) {
+                try {
+                    const hit = findExportedSymbol(fileURLToPath(target.uri), importBinding.importedName);
+                    if (hit?.file) {
+                        const exported = loadDocumentFromUri(pathToFileURL(hit.file).toString(), project.documents);
+                        const symbols = exported ? collectExportedSymbolLocations(exported).get(importBinding.importedName) : null;
+                        if (symbols && symbols.length > 0) {
+                            return symbols;
+                        }
+                        return [{
+                            uri: pathToFileURL(hit.file).toString(),
+                            range: {
+                                start: { line: hit.line, character: 0 },
+                                end: { line: hit.line, character: 0 },
+                            },
+                        }];
+                    }
+                } catch {
+                    // Fall through to local definition search.
+                }
             }
         }
     }
@@ -274,7 +332,7 @@ connection.onReferences(({ textDocument, position, context }) => {
         return [];
     }
     const project = buildProjectContext(textDocument.uri, documents.all());
-    const linkedReferences = findLinkedReferences(project.documents, document, position, context.includeDeclaration ?? true, (documentUri, specifier) => resolveRelativeModule(documentUri, specifier, project.documents));
+    const linkedReferences = findLinkedReferences(project.documents, document, position, context.includeDeclaration ?? true, (documentUri, specifier) => resolveImportedDocument(documentUri, specifier, project.documents));
     if (linkedReferences.length > 0) {
         return linkedReferences;
     }
@@ -293,7 +351,7 @@ connection.onDocumentLinks(({ textDocument }) => {
         return [];
     }
     const project = buildProjectContext(textDocument.uri, documents.all());
-    return collectRelativeImportDocumentLinks(document, (specifier) => resolveRelativeModule(textDocument.uri, specifier, project.documents));
+    return collectRelativeImportDocumentLinks(document, (specifier) => resolveImportedDocument(textDocument.uri, specifier, project.documents));
 });
 connection.onSelectionRanges(({ textDocument, positions }) => {
     const document = loadDocumentFromUri(textDocument.uri, documents.all());
@@ -319,7 +377,7 @@ connection.languages.inlayHint.on(({ textDocument, range }) => {
         return [];
     }
     const project = buildProjectContext(textDocument.uri, documents.all());
-    return buildInlayHints(project.documents, document, range, (documentUri, specifier) => resolveRelativeModule(documentUri, specifier, project.documents));
+    return buildInlayHints(project.documents, document, range, (documentUri, specifier) => resolveImportedDocument(documentUri, specifier, project.documents));
 });
 connection.languages.semanticTokens.on(({ textDocument }) => {
     const document = loadDocumentFromUri(textDocument.uri, documents.all());
@@ -344,6 +402,8 @@ connection.onCodeAction(({ textDocument, context }) => {
         ...buildQuickFixActions(document, diagnostics),
         ...buildMissingImportActions(document, diagnostics, { documents: documents.all(), projectRoot }),
         ...buildCreateMethodActions(document, diagnostics),
+        ...buildOhPackageActions(document, diagnostics),
+        ...buildResourceActions(document, diagnostics),
     ];
     const wantsOrganize = (context.only ?? []).some((kind) => String(kind).startsWith("source"));
     if (wantsOrganize) {
@@ -364,6 +424,10 @@ connection.onCompletion(({ textDocument, position }) => {
     const attributes = componentAttributeCompletions(document.getText(), position, textDocument.uri);
     if (attributes) {
         return attributes;
+    }
+    const resources = buildResourceCompletionItems(document, position);
+    if (resources) {
+        return resources;
     }
     const qualified = qualifiedCompletions(document.getText(), position, fromFile);
     if (qualified) {
@@ -407,7 +471,7 @@ connection.onCompletion(({ textDocument, position }) => {
             character: memberAccessContext.range.start.character + memberAccessContext.receiver.length - 1,
         });
         if (importBinding) {
-            const target = resolveRelativeModule(textDocument.uri, importBinding.specifier, project.documents);
+            const target = resolveImportedDocument(textDocument.uri, importBinding.specifier, project.documents);
             if (target) {
                 const items = buildClassMemberCompletionItems(target, importBinding.importedName, memberAccessContext.prefix);
                 if (items.length > 0) {
@@ -422,7 +486,7 @@ connection.onCompletion(({ textDocument, position }) => {
     }
     const namedImportContext = getNamedImportContextAtPosition(document, position);
     if (namedImportContext) {
-        const target = resolveRelativeModule(textDocument.uri, namedImportContext.specifier, project.documents);
+        const target = resolveImportedDocument(textDocument.uri, namedImportContext.specifier, project.documents);
         if (target) {
             return buildNamedImportCompletionItems(document, position, target);
         }
@@ -441,13 +505,21 @@ connection.onCompletion(({ textDocument, position }) => {
     }
     return buildCompletionItems(project.documents, document, position);
 });
+connection.onCompletionResolve((item) => resolveCompletionItem(item, documents.all()));
+connection.onPrepareRename(({ textDocument, position }) => {
+    const document = loadDocumentFromUri(textDocument.uri, documents.all());
+    if (!document) {
+        return null;
+    }
+    return prepareRename(document, position);
+});
 connection.onRenameRequest(({ textDocument, position, newName }) => {
     const document = loadDocumentFromUri(textDocument.uri, documents.all());
     if (!document) {
         return null;
     }
     const project = buildProjectContext(textDocument.uri, documents.all());
-    const linkedEdit = buildLinkedRenameEdit(project.documents, document, position, newName, (documentUri, specifier) => resolveRelativeModule(documentUri, specifier, project.documents));
+    const linkedEdit = buildLinkedRenameEdit(project.documents, document, position, newName, (documentUri, specifier) => resolveImportedDocument(documentUri, specifier, project.documents));
     if (linkedEdit) {
         return linkedEdit;
     }
@@ -488,7 +560,7 @@ connection.onSignatureHelp(({ textDocument, position }) => {
     if (sdkSignature) {
         return sdkSignature;
     }
-    return buildSignatureHelp(project.documents, document, position, (documentUri, specifier) => resolveRelativeModule(documentUri, specifier, project.documents));
+    return buildSignatureHelp(project.documents, document, position, (documentUri, specifier) => resolveImportedDocument(documentUri, specifier, project.documents));
 });
 // Call Hierarchy — use generic request handlers for broader version compatibility
 connection.onRequest("textDocument/prepareCallHierarchy", (({ textDocument, position, }) => {
@@ -527,8 +599,13 @@ async function validateTextDocument(textDocument) {
             return [];
         }
     };
-    diagnostics.push(...safe("core diagnostics", () => collectDiagnostics(textDocument, settings, documents.all())));
     const fromFile = textDocument.uri.startsWith("file://") ? fileURLToPath(textDocument.uri) : null;
+    if (fromFile?.endsWith(".json5")) {
+        diagnostics.push(...safe("project config", () => collectProjectConfigDiagnostics(textDocument, settings.maxNumberOfProblems)));
+        connection.sendDiagnostics({ uri: textDocument.uri, diagnostics });
+        return;
+    }
+    diagnostics.push(...safe("core diagnostics", () => collectDiagnostics(textDocument, settings, documents.all())));
     const compilerUsable = compilerEnabled() && Boolean(fromFile) && /\.(ets|ts)$/u.test(fromFile)
         && textDocument.getText().length <= 400_000 && existsSync(fromFile);
     diagnostics.push(...safe("unresolved imports", () => unresolvedImportDiagnostics(textDocument.getText(), (specifier) => Boolean(resolveSdkFile(specifier) || (fromFile && resolveOhpmFile(fromFile, specifier))))));
@@ -757,6 +834,66 @@ async function getDocumentSettings(_resource) {
 connection.onExit(() => {
     stopCompilerWorker();
 });
+async function indexSdkModules() {
+    await withWorkDoneProgress(connection, "Indexing HarmonyOS SDK", async (report) => {
+        report(5, "Resolving SDK");
+        const resolved = normalizeSdkRoot(sdkRoot());
+        if (!resolved) {
+            const searched = describeSdkSearch();
+            connection.console.log(`arkts-lsp: HarmonyOS SDK not found. Searched:\n${searched.join("\n")}`);
+            report(100, "SDK not found");
+            return;
+        }
+        report(40, resolved);
+        const count = listSdkModuleSpecifiers().length;
+        report(100, `${count} SDK modules`);
+        connection.console.log(`arkts-lsp: indexed ${count} SDK modules from ${resolved}`);
+    });
+}
+
+async function refreshWorkspaceDependencyMap(fromFile) {
+    await withWorkDoneProgress(connection, "Refreshing dependency map", async (report) => {
+        report(10, fromFile);
+        const map = refreshDependencyMap(fromFile);
+        report(100, map ? map.file : "dependency map not found");
+    });
+}
+
+function publishConfigDiagnostics(changes) {
+    for (const change of changes) {
+        if (!change.uri?.startsWith("file://")) {
+            continue;
+        }
+        let filePath;
+        try {
+            filePath = fileURLToPath(change.uri);
+        } catch {
+            continue;
+        }
+        const name = basename(filePath);
+        if (!["oh-package.json5", "module.json5", "app.json5", "build-profile.json5"].includes(name)) {
+            continue;
+        }
+        if (isGeneratedOrVendorConfig(filePath)) {
+            continue;
+        }
+        if (!existsSync(filePath)) {
+            connection.sendDiagnostics({ uri: change.uri, diagnostics: [] });
+            continue;
+        }
+        try {
+            const text = readFileSync(filePath, "utf8");
+            const document = TextDocument.create(change.uri, "json5", 1, text);
+            connection.sendDiagnostics({
+                uri: change.uri,
+                diagnostics: collectProjectConfigDiagnostics(document, globalSettings.maxNumberOfProblems),
+            });
+        } catch (error) {
+            connection.console.error(`arkts-lsp: config diagnostics failed: ${String(error)}`);
+        }
+    }
+}
+
 async function runProjectDiagnostics() {
     if (!workspaceRootUri?.startsWith("file://")) {
         return;
@@ -770,15 +907,27 @@ async function runProjectDiagnostics() {
     if (!root) {
         return;
     }
-    const checked = await collectProjectDiagnostics(root, {
-        openUris: documents.all().map((document) => document.uri),
-        limit: globalSettings.projectDiagnosticsLimit ?? 400,
-        maxProblems: globalSettings.maxNumberOfProblems,
-        onFile: (uri, diagnostics) => {
-            connection.sendDiagnostics({ uri, diagnostics });
-        },
+    await withWorkDoneProgress(connection, "ArkTS project diagnostics", async (report) => {
+        report(0, root);
+        const checked = await collectProjectDiagnostics(root, {
+            openUris: documents.all().map((document) => document.uri),
+            limit: globalSettings.projectDiagnosticsLimit ?? 400,
+            maxProblems: globalSettings.maxNumberOfProblems,
+            compilerDiagnostics: globalSettings.compilerDiagnostics !== false,
+            projectProgram: globalSettings.projectProgram !== false,
+            ignoredCodes: globalSettings.compilerIgnoredCodes,
+            reportImplicitAny: globalSettings.compilerReportImplicitAny === true,
+            onFile: (uri, diagnostics) => {
+                connection.sendDiagnostics({ uri, diagnostics });
+            },
+            onProgress: (done, total) => {
+                const percentage = total > 0 ? Math.min(99, Math.round((done / total) * 100)) : 0;
+                report(percentage, `${done}/${total}`);
+            },
+        });
+        report(100, `${checked} files`);
+        connection.console.log(`arkts-lsp: project diagnostics for ${checked} closed files`);
     });
-    connection.console.log(`arkts-lsp: project diagnostics for ${checked} closed files`);
 }
 
 documents.listen(connection);

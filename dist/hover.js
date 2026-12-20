@@ -1,3 +1,7 @@
+import { readFileSync } from "node:fs";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { SymbolKind } from "vscode-languageserver/node.js";
+import { TextDocument } from "vscode-languageserver-textdocument";
 import { resolveLinkedReferenceTarget } from "./navigation.js";
 import { findNodesByType, getBuildMethodComponentTree, getDecoratorNames, getDecoratorInfo, getMonitorDecorators, getProviderConsumerPairs, getComputedMethods, getWatchDecorators, parseArkTS } from "./parser.js";
 import { escapeMarkdown, getEnclosingTypeContextAtPosition, getImportBindingAtPosition, getWordAtPosition } from "./text.js";
@@ -7,6 +11,7 @@ import { lookupImportedBuilder, resolveImportedBuilders } from "./builder-resolv
 import { getComponentProps } from "./component-props.js";
 import { buildTypeHover } from "./type-hover.js";
 import { buildDeclaredTypeHover } from "./typed-hover.js";
+import { findExportedSymbol } from "./harmony-project.js";
 export function buildHover(document, position) {
     // Check decorator-specific hovers first (precise position matching on decorator nodes)
     const monitorHover = buildMonitorDecoratorHover(document, position);
@@ -82,43 +87,77 @@ export function buildHover(document, position) {
             },
         };
     }
-    const lineText = document.getText({
-        start: { line: position.line, character: 0 },
-        end: { line: position.line + 1, character: 0 },
-    }).trim();
-    if (!lineText) {
+    return null;
+}
+function loadHoverDocument(filePath, documents) {
+    const uri = pathToFileURL(filePath).toString();
+    const open = documents.find((document) => document.uri === uri);
+    if (open) {
+        return open;
+    }
+    try {
+        return TextDocument.create(uri, filePath.endsWith(".ets") ? "arkts" : "typescript", 0, readFileSync(filePath, "utf8"));
+    }
+    catch {
         return null;
     }
+}
+function resolveExportedHoverTarget(targetDocument, importedName, documents) {
+    if (!targetDocument || !importedName) {
+        return null;
+    }
+    const local = collectDocumentSymbols(targetDocument).find((symbol) => symbol.name === importedName);
+    if (local) {
+        return { document: targetDocument, symbol: local, declarationText: declarationSnippet(readLine(targetDocument, local.location.range.start.line), importedName) };
+    }
+    if (!targetDocument.uri.startsWith("file://") || importedName === "default" || importedName === "*") {
+        return null;
+    }
+    let hit = null;
+    try {
+        hit = findExportedSymbol(fileURLToPath(targetDocument.uri), importedName);
+    }
+    catch {
+        return null;
+    }
+    if (!hit?.file) {
+        return null;
+    }
+    const document = loadHoverDocument(hit.file, documents);
+    if (!document) {
+        return null;
+    }
+    const symbol = collectDocumentSymbols(document).find((candidate) => candidate.name === importedName);
+    if (symbol) {
+        return { document, symbol, declarationText: declarationSnippet(readLine(document, symbol.location.range.start.line), importedName) };
+    }
+    const declarationText = declarationSnippet(readLine(document, hit.line), importedName);
     return {
-        contents: {
-            kind: "markdown",
-            value: ["### ArkTS LSP", "", "MVP hover information for the current line.", "", `Line content: \`${escapeMarkdown(lineText)}\``].join("\n"),
-        },
+        document,
+        symbol: { name: importedName, kind: SymbolKind.Variable },
+        declarationText,
     };
 }
 export function buildLinkedHover(documents, document, position, resolveImportTarget) {
     const importBinding = getImportBindingAtPosition(document, position);
     if (importBinding) {
         const targetDocument = resolveImportTarget(document.uri, importBinding.specifier);
-        const exportedSymbol = targetDocument
-            ? collectDocumentSymbols(targetDocument).find((symbol) => symbol.name === importBinding.importedName)
-            : null;
-        if (exportedSymbol && targetDocument) {
-            const declarationText = readLine(targetDocument, exportedSymbol.location.range.start.line).trim();
-            const decorators = getDecoratorsForNamedTopLevelDeclaration(targetDocument, importBinding.importedName);
+        const exported = resolveExportedHoverTarget(targetDocument, importBinding.importedName, documents);
+        if (exported) {
+            const decorators = getDecoratorsForNamedTopLevelDeclaration(exported.document, importBinding.importedName);
             return {
                 contents: {
                     kind: "markdown",
                     value: [
-                        `### ${symbolKindLabel(exportedSymbol.kind)} \`${importBinding.localName}\``,
+                        `### ${symbolKindLabel(exported.symbol.kind)} \`${importBinding.localName}\``,
                         "",
                         importBinding.localName === importBinding.importedName
                             ? `Imported from \`${importBinding.specifier}\``
                             : `Alias of \`${importBinding.importedName}\` from \`${importBinding.specifier}\``,
                         "",
-                        `Defined in \`${displayDocumentName(targetDocument.uri)}\``,
+                        `Defined in \`${displayDocumentName(exported.document.uri)}\``,
                         "",
-                        `Declaration: \`${escapeMarkdown(declarationText)}\``,
+                        `Declaration: \`${escapeMarkdown(exported.declarationText)}\``,
                         ...formatDecoratorDetails(decorators),
                     ].join("\n"),
                 },
@@ -130,21 +169,20 @@ export function buildLinkedHover(documents, document, position, resolveImportTar
         return declaredHover;
     }
     const linkedTarget = resolveLinkedReferenceTarget(documents, document, position, resolveImportTarget);
-    const exportedSymbol = linkedTarget
-        ? collectDocumentSymbols(linkedTarget.exportedDocument).find((symbol) => symbol.name === linkedTarget.exportedName)
+    const exported = linkedTarget
+        ? resolveExportedHoverTarget(linkedTarget.exportedDocument, linkedTarget.exportedName, documents)
         : null;
-    if (linkedTarget && exportedSymbol) {
-        const declarationText = readLine(linkedTarget.exportedDocument, exportedSymbol.location.range.start.line).trim();
-        const decorators = getDecoratorsForNamedTopLevelDeclaration(linkedTarget.exportedDocument, linkedTarget.exportedName);
+    if (linkedTarget && exported) {
+        const decorators = getDecoratorsForNamedTopLevelDeclaration(exported.document, linkedTarget.exportedName);
         return {
             contents: {
                 kind: "markdown",
                 value: [
-                    `### ${symbolKindLabel(exportedSymbol.kind)} \`${linkedTarget.exportedName}\``,
+                    `### ${symbolKindLabel(exported.symbol.kind)} \`${linkedTarget.exportedName}\``,
                     "",
-                    `Defined in \`${displayDocumentName(linkedTarget.exportedDocument.uri)}\``,
+                    `Defined in \`${displayDocumentName(exported.document.uri)}\``,
                     "",
-                    `Declaration: \`${escapeMarkdown(declarationText)}\``,
+                    `Declaration: \`${escapeMarkdown(exported.declarationText)}\``,
                     ...formatDecoratorDetails(decorators),
                 ].join("\n"),
             },
@@ -156,11 +194,14 @@ export function buildLinkedHover(documents, document, position, resolveImportTar
         const importedComponents = resolveImportedComponents(document, documents);
         const imported = lookupImportedComponent(word, importedComponents);
         if (imported) {
-            const targetDoc = documents.find((d) => d.uri === imported.targetUri);
+            const targetDoc = documents.find((d) => d.uri === imported.targetUri)
+                ?? (imported.targetUri.startsWith("file://")
+                    ? loadHoverDocument(fileURLToPath(imported.targetUri), documents)
+                    : null);
             if (targetDoc) {
                 const targetSymbol = collectDocumentSymbols(targetDoc).find((s) => s.name === imported.structName);
                 const declarationText = targetSymbol
-                    ? readLine(targetDoc, targetSymbol.location.range.start.line).trim()
+                    ? declarationSnippet(readLine(targetDoc, targetSymbol.location.range.start.line), imported.structName)
                     : null;
                 const decorators = getDecoratorsForNamedTopLevelDeclaration(targetDoc, imported.structName);
                 const lines = [
@@ -424,6 +465,21 @@ function isWithinRange(position, start, end) {
 }
 function singleLine(text) {
     return text.replace(/\s+/gu, " ").trim();
+}
+function declarationSnippet(text, name) {
+    const compact = singleLine(text);
+    if (compact.length <= 200) {
+        return compact;
+    }
+    if (name) {
+        const index = compact.indexOf(name);
+        if (index >= 0) {
+            const start = Math.max(0, index - 40);
+            const end = Math.min(compact.length, index + name.length + 80);
+            return `${start > 0 ? "..." : ""}${compact.slice(start, end)}${end < compact.length ? "..." : ""}`;
+        }
+    }
+    return `${compact.slice(0, 197)}...`;
 }
 function buildComponentTreeHover(document, position) {
     const tree = parseArkTS(document);

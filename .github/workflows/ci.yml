@@ -26,6 +26,29 @@ jobs:
       - run: npm run test:compiler
       - run: npm run test:compiler:bundled
 
+  prebuild:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15-intel
+            platform: darwin-x64
+          - os: ubuntu-24.04-arm
+            platform: linux-arm64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Load the ${{ matrix.platform }} prebuild
+        run: |
+          node -e "if (process.platform + '-' + process.arch !== '${{ matrix.platform }}') { console.error('expected ${{ matrix.platform }}, got ' + process.platform + '-' + process.arch); process.exit(1); }"
+          node scripts/prebuild-smoke.mjs
+      - run: npm run smoke
+
   package:
     runs-on: ubuntu-latest
     steps:
@@ -43,6 +66,18 @@ jobs:
             const bad = files.filter((file) => /(^|\/)(node_modules|binding\.gyp)$/.test(file) || file.includes('/node_modules/'));
             if (bad.length > 0) {
               console.error('unexpected files in package:', bad.join(', '));
+              process.exit(1);
+            }
+            const prebuilds = [
+              'vendor/tree-sitter-arkts/prebuilds/darwin-arm64/tree-sitter-arkts.node',
+              'vendor/tree-sitter-arkts/prebuilds/darwin-x64/tree-sitter-arkts.node',
+              'vendor/tree-sitter-arkts/prebuilds/linux-arm64/tree-sitter-arkts.node',
+              'vendor/tree-sitter-arkts/prebuilds/linux-x64/tree-sitter-arkts.node',
+              'vendor/tree-sitter-arkts/prebuilds/win32-x64/tree-sitter-arkts.node',
+            ];
+            const missing = prebuilds.filter((file) => !files.includes(file));
+            if (missing.length > 0) {
+              console.error('missing prebuilds in package:', missing.join(', '));
               process.exit(1);
             }
             console.log('package files:', files.length);

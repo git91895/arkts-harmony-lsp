@@ -1,18 +1,11 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { parseJson5 } from "./json5.js";
 
 // Reads the project's build-profile.json5 (the app level one) so checks can use
 // the same compatibleSdkVersion that the build uses.
 
 const cache = new Map();
-
-function parseJson5(text) {
-    const stripped = text
-        .replace(/\/\*[\s\S]*?\*\//gu, (match) => match.replace(/[^\n]/gu, " "))
-        .replace(/\/\/[^\n]*/gu, (match) => match.replace(/[^\n]/gu, " "))
-        .replace(/,(\s*[}\]])/gu, "$1");
-    return JSON.parse(stripped);
-}
 
 export function findBuildProfile(filePath) {
     let dir = dirname(filePath);

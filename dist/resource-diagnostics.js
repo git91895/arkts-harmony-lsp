@@ -3,13 +3,15 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from "node:pat
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { DiagnosticSeverity } from "vscode-languageserver/node.js";
 import { parseArkTS } from "./parser.js";
+import { sdkRoot } from "./sdk-resolver.js";
 import { escapeRegExp } from "./text.js";
 
-// DevEco resolves `$r('app.media.icon')` and `$rawfile('a.json')` against the
-// module's resources directory and reports a missing resource. This check walks
-// the same directories.
+// DevEco resolves `$r('app.media.icon')`, `$r('sys.color.*')` and
+// `$rawfile('a.json')` against the module resources and the SDK system
+// resource catalog (`toolchains/id_defined.json`).
 
 const cache = new Map();
+const sysCache = { stamp: "", index: new Map(), files: new Map() };
 
 function findResourceRoots(filePath) {
     const roots = [];
@@ -137,13 +139,260 @@ function loadResources(root) {
     return index;
 }
 
+function resourceIndexFor(filePath) {
+    const roots = findResourceRoots(filePath);
+    const index = new Map();
+    for (const root of roots) {
+        for (const [key, value] of loadResources(root)) {
+            index.set(key, value);
+        }
+    }
+    return index;
+}
+
+function sysCatalogFiles() {
+    const root = sdkRoot();
+    if (!root) {
+        return [];
+    }
+    return [
+        join(root, "openharmony/toolchains/id_defined.json"),
+        join(root, "hms/toolchains/id_defined.json"),
+    ].filter((file) => existsSync(file));
+}
+
+function loadSysResources() {
+    const files = sysCatalogFiles();
+    const stamp = files.map((file) => {
+        try {
+            return `${file}:${statSync(file).mtimeMs}`;
+        } catch {
+            return `${file}:missing`;
+        }
+    }).join("|");
+    if (sysCache.stamp === stamp) {
+        return sysCache.index;
+    }
+    const index = new Map();
+    const sources = new Map();
+    for (const file of files) {
+        try {
+            const data = JSON.parse(readFileSync(file, "utf8"));
+            for (const entry of data.record ?? []) {
+                if (!entry?.type || !entry?.name) {
+                    continue;
+                }
+                const key = `${entry.type}.${entry.name}`;
+                if (!index.has(key)) {
+                    index.set(key, true);
+                    sources.set(key, file);
+                }
+            }
+        } catch {
+            continue;
+        }
+    }
+    sysCache.stamp = stamp;
+    sysCache.index = index;
+    sysCache.files = sources;
+    return index;
+}
+
+function editDistance(left, right) {
+    if (left === right) {
+        return 0;
+    }
+    const a = left.toLowerCase();
+    const b = right.toLowerCase();
+    const previous = Array.from({ length: b.length + 1 }, (_, index) => index);
+    for (let i = 1; i <= a.length; i += 1) {
+        let diagonal = previous[0];
+        previous[0] = i;
+        for (let j = 1; j <= b.length; j += 1) {
+            const nextDiagonal = previous[j];
+            const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+            previous[j] = Math.min(previous[j] + 1, previous[j - 1] + 1, diagonal + cost);
+            diagonal = nextDiagonal;
+        }
+    }
+    return previous[b.length];
+}
+
+function resourceName(literal) {
+    const text = String(literal ?? "");
+    const match = /^(?:app|sys)\.[A-Za-z][A-Za-z0-9_]*\.(.+)$/u.exec(text);
+    return match ? match[1] : text.replace(/^\/+/u, "");
+}
+
+function nearestCandidate(literal, candidates) {
+    const name = resourceName(literal);
+    let bestPrefix = null;
+    let bestPrefixExtra = Infinity;
+    let best = null;
+    let bestScore = Infinity;
+    const limit = Math.max(1, Math.min(3, Math.floor(name.length / 3) || 1));
+    for (const candidate of candidates) {
+        if (!candidate || candidate === literal) {
+            continue;
+        }
+        const candidateName = resourceName(candidate);
+        if (candidateName.startsWith(name) && name.length >= 3) {
+            const extra = candidateName.length - name.length;
+            if (extra < bestPrefixExtra || (extra === bestPrefixExtra && candidate < bestPrefix)) {
+                bestPrefix = candidate;
+                bestPrefixExtra = extra;
+            }
+            continue;
+        }
+        const score = editDistance(name, candidateName);
+        if (score > limit) {
+            continue;
+        }
+        if (score < bestScore || (score === bestScore && candidate < best)) {
+            best = candidate;
+            bestScore = score;
+        }
+    }
+    return bestPrefix ?? best;
+}
+
+function appResourceLabels(index) {
+    const labels = [];
+    for (const key of index.keys()) {
+        if (key.startsWith("rawfile.")) {
+            continue;
+        }
+        const [type, ...rest] = key.split(".");
+        const name = rest.join(".");
+        if (type === "media" && name.includes(".")) {
+            continue;
+        }
+        labels.push(`app.${type}.${name}`);
+    }
+    return labels;
+}
+
+function sysResourceLabels(index) {
+    return [...index.keys()].map((key) => `sys.${key}`);
+}
+
+function missingResourceMessage(kind, literal, suggestion) {
+    const base = kind === "rawfile" ? `Rawfile not found: ${literal}` : `Resource not found: ${literal}`;
+    return suggestion ? `${base}. Did you mean '${suggestion}'?` : base;
+}
+
+function suggestionForLiteral(filePath, callee, literal) {
+    if (callee === "$rawfile") {
+        const names = [];
+        for (const key of resourceIndexFor(filePath).keys()) {
+            if (key.startsWith("rawfile.")) {
+                names.push(key.slice("rawfile.".length));
+            }
+        }
+        return nearestCandidate(literal.replace(/^\/+/u, ""), names);
+    }
+    const app = /^app\.([a-zA-Z]+)\.(.+)$/u.exec(literal);
+    if (app) {
+        const prefix = `app.${app[1]}.`;
+        return nearestCandidate(literal, appResourceLabels(resourceIndexFor(filePath)).filter((label) => label.startsWith(prefix)));
+    }
+    const sys = /^sys\.([a-zA-Z]+)\.(.+)$/u.exec(literal);
+    if (sys) {
+        const prefix = `sys.${sys[1]}.`;
+        return nearestCandidate(literal, sysResourceLabels(loadSysResources()).filter((label) => label.startsWith(prefix)));
+    }
+    return null;
+}
+
+function resourceCompletionContext(text, position) {
+    const line = text.split(/\r?\n/u)[position.line] ?? "";
+    const head = line.slice(0, Math.min(position.character, line.length));
+    const raw = /\$rawfile\(\s*(['"])([^'"]*)$/u.exec(head);
+    if (raw) {
+        return { callee: "$rawfile", quote: raw[1], prefix: raw[2] };
+    }
+    const resource = /\$r\(\s*(['"])([^'"]*)$/u.exec(head);
+    if (resource) {
+        return { callee: "$r", quote: resource[1], prefix: resource[2] };
+    }
+    return null;
+}
+
+export function buildResourceCompletionItems(document, position) {
+    if (!document?.uri?.startsWith("file://") || !/\.(ets|ts)$/u.test(document.uri)) {
+        return null;
+    }
+    const context = resourceCompletionContext(document.getText(), position);
+    if (!context) {
+        return null;
+    }
+    const filePath = fileURLToPath(document.uri);
+    const index = resourceIndexFor(filePath);
+    const sysIndex = loadSysResources();
+    if (index.size === 0 && sysIndex.size === 0) {
+        return [];
+    }
+    const labels = [];
+    if (context.callee === "$rawfile") {
+        for (const key of index.keys()) {
+            if (key.startsWith("rawfile.")) {
+                labels.push(key.slice("rawfile.".length));
+            }
+        }
+    } else {
+        const appTypes = new Set();
+        for (const key of index.keys()) {
+            if (key.startsWith("rawfile.")) {
+                continue;
+            }
+            const dot = key.indexOf(".");
+            if (dot > 0) {
+                appTypes.add(key.slice(0, dot));
+            }
+        }
+        const sysTypes = new Set();
+        for (const key of sysIndex.keys()) {
+            const dot = key.indexOf(".");
+            if (dot > 0) {
+                sysTypes.add(key.slice(0, dot));
+            }
+        }
+        if (!context.prefix || context.prefix === "app" || context.prefix === "app.") {
+            if (index.size > 0) {
+                labels.push("app");
+                for (const type of [...appTypes].sort()) {
+                    labels.push(`app.${type}`);
+                }
+            }
+        }
+        if (sysIndex.size > 0 && (!context.prefix || context.prefix === "sys" || context.prefix === "sys." || "sys".startsWith(context.prefix))) {
+            labels.push("sys");
+            for (const type of [...sysTypes].sort()) {
+                labels.push(`sys.${type}`);
+            }
+        }
+        labels.push(...appResourceLabels(index), ...sysResourceLabels(sysIndex));
+    }
+    const prefix = context.prefix;
+    return [...new Set(labels)]
+        .filter((label) => label.startsWith(prefix))
+        .sort()
+        .map((label) => ({
+            label,
+            kind: 20,
+            insertText: label,
+            detail: context.callee === "$rawfile" ? "rawfile" : label.startsWith("sys") ? "system resource" : "resource",
+        }));
+}
+
 export function collectResourceDiagnostics(document, maxProblems = 50) {
     if (!document.uri.startsWith("file://") || !/\.(ets|ts)$/u.test(document.uri)) {
         return [];
     }
     const filePath = fileURLToPath(document.uri);
     const roots = findResourceRoots(filePath);
-    if (roots.length === 0) {
+    const sysIndex = loadSysResources();
+    if (roots.length === 0 && sysIndex.size === 0) {
         return [];
     }
     const tree = parseArkTS(document);
@@ -175,18 +424,32 @@ export function collectResourceDiagnostics(document, maxProblems = 50) {
     };
     const contextOf = (node, literal, callee) => {
         if (callee === "$rawfile") {
+            if (roots.length === 0) {
+                return;
+            }
             if (!index.has(`rawfile.${literal.replace(/^\/+/u, "")}`)) {
-                push(node, `Rawfile not found: ${literal}`);
+                push(node, missingResourceMessage("rawfile", literal, suggestionForLiteral(filePath, callee, literal)));
             }
             return;
         }
-        const match = /^app\.([a-zA-Z]+)\.(.+)$/u.exec(literal);
-        if (!match) {
+        const app = /^app\.([a-zA-Z]+)\.(.+)$/u.exec(literal);
+        if (app) {
+            if (roots.length === 0) {
+                return;
+            }
+            const [, type, name] = app;
+            if (!index.has(`${type}.${name}`)) {
+                push(node, missingResourceMessage("resource", literal, suggestionForLiteral(filePath, callee, literal)));
+            }
             return;
         }
-        const [, type, name] = match;
-        if (!index.has(`${type}.${name}`)) {
-            push(node, `Resource not found: ${literal}`);
+        const sys = /^sys\.([a-zA-Z]+)\.(.+)$/u.exec(literal);
+        if (!sys || sysIndex.size === 0) {
+            return;
+        }
+        const [, type, name] = sys;
+        if (!sysIndex.has(`${type}.${name}`)) {
+            push(node, missingResourceMessage("resource", literal, suggestionForLiteral(filePath, callee, literal)));
         }
     };
     const push = (node, message) => {
@@ -282,6 +545,10 @@ function resolveResourceFiles(roots, callee, literal) {
         }
         return hits;
     }
+    const sysHits = sysResourceHits(literal);
+    if (sysHits.length > 0 || /^sys\./u.test(literal)) {
+        return sysHits;
+    }
     const match = /^app\.([A-Za-z][A-Za-z0-9_]*)\.(.+)$/u.exec(literal);
     if (!match) {
         return hits;
@@ -299,6 +566,20 @@ function resolveResourceFiles(roots, callee, literal) {
         }
     }
     return hits;
+}
+
+function sysResourceHits(literal) {
+    const match = /^sys\.([A-Za-z][A-Za-z0-9_]*)\.(.+)$/u.exec(literal);
+    if (!match) {
+        return [];
+    }
+    loadSysResources();
+    const file = sysCache.files.get(`${match[1]}.${match[2]}`);
+    if (!file) {
+        return [];
+    }
+    const range = nameRangeIn(file, match[2]);
+    return range ? [{ file, range }] : [fileHit(file)];
 }
 
 function qualifierDirs(root) {
@@ -452,4 +733,52 @@ function isFileInside(root, file) {
     catch {
         return false;
     }
+}
+
+function literalRangeInDiagnostic(document, diagnostic) {
+    const text = document.getText(diagnostic.range);
+    const match = /(['"])([^'"]+)\1/u.exec(text);
+    if (!match) {
+        return null;
+    }
+    const startOffset = document.offsetAt(diagnostic.range.start) + match.index + 1;
+    return {
+        start: document.positionAt(startOffset),
+        end: document.positionAt(startOffset + match[2].length),
+        literal: match[2],
+    };
+}
+
+export function buildResourceActions(document, diagnostics) {
+    if (!document?.uri?.startsWith("file://")) {
+        return [];
+    }
+    const filePath = fileURLToPath(document.uri);
+    const actions = [];
+    for (const diagnostic of diagnostics ?? []) {
+        if (diagnostic.code !== "resource-not-found") {
+            continue;
+        }
+        const range = literalRangeInDiagnostic(document, diagnostic);
+        if (!range) {
+            continue;
+        }
+        const fromMessage = /Did you mean '([^']+)'\?/u.exec(diagnostic.message ?? "");
+        const callee = /Rawfile not found:/u.test(diagnostic.message ?? "") ? "$rawfile" : "$r";
+        const suggestion = fromMessage?.[1] ?? suggestionForLiteral(filePath, callee, range.literal);
+        if (!suggestion) {
+            continue;
+        }
+        actions.push({
+            title: `Change to '${suggestion}'`,
+            kind: "quickfix",
+            diagnostics: [diagnostic],
+            edit: {
+                changes: {
+                    [document.uri]: [{ range: { start: range.start, end: range.end }, newText: suggestion }],
+                },
+            },
+        });
+    }
+    return actions;
 }

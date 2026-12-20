@@ -2,6 +2,42 @@
 
 本文件记录 `arkts-harmony-lsp` 的主要变更，格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本。
 
+## [0.3.2] - 2026-12-20
+
+补齐多模块、ohpm / HAR 解析和未打开文件诊断，并加上 Intel Mac 与 ARM Linux 预编译。
+
+### 新增
+
+- 多模块工程的根目录提升到应用根，跨模块补全、跳转和引用能看到其它模块的源码。
+- 跨行 `import { A, B }` 会完整解析，导入符号的跳转和补全不再漏掉第二行及之后的名字。
+- `.ets` 大纲现在包含 class、interface、enum 及其成员。
+- `@ohos/hvigor` 与 `@ohos/hvigor-ohos-plugin` 解析到本机 DevEco 的 `tools/hvigor` 目录。
+- SDK / DevEco 探测集中到一处：编译器、SDK 解析和 Code Linter 共用 `DEVECO_HOME`、`OHOS_SDK_ROOT` 与平台默认路径。macOS 上 `DEVECO_HOME` 可指向 `.app`，会自动进入 `Contents/`。Linux 增加 `/opt/DevEco-Studio` 与 `~/DevEco-Studio`；Windows 增加 `D:/Application/Huawei/DevEco Studio`、`D:/Program Files/...` 和 `%LOCALAPPDATA%\Huawei\DevecoStudio`。找不到 SDK 时会在日志里列出已搜索路径，并继续回退到随包编译器。
+- 只读接入已有的 `.hvigor/dependencyMap/dependencyMap.json5` 与 `oh-package-lock.json5`，用来解析 ohpm / HAR / HSP / `file:` / `@module:` 依赖。图不存在或无法解析时，仍按 `oh_modules` 向上查找，包括 `location` 这种不带斜杠的本地模块名。语言服务不会写入 `.hvigor`，也不会执行 `hvigor --sync` 或 `ohpm install`。
+- 打开或变更 `oh-package.json5` 时检查未安装依赖、无效的本地 `file:` 路径，以及 lock / 声明不一致。
+- 监听 `module.json5`、`app.json5`、`oh-package-lock.json5` 和 `.hvigor/dependencyMap/**`，变化后刷新诊断和依赖缓存。
+- 工程诊断、SDK 索引和依赖图刷新使用标准 LSP `$/progress`（workDoneProgress）。
+- `Cannot find name` 的补 import 现在覆盖 `@kit.*` 和已安装 ohpm / HAR / HSP 包的导出。同名符号优先建议 `@kit.*`。
+- `$r('app.*')` / `$rawfile()` 在字符串参数里补全资源名。
+- `oh-package.json5` 的未安装依赖、无效 `file:` 路径、未知 `@module:` 和 lock 缺失提供 `Remove dependency 'X'`。不会自动执行 `ohpm install`。
+- `$r('sys.*')` 按本机 SDK `toolchains/id_defined.json` 补全和校验；没有 SDK 时仍跳过系统资源。
+- `Resource not found` / `Rawfile not found` 会提示相近资源名，并提供 `Change to '...'`。
+- 重命名前通过 `prepareRename` 确认光标处标识符；补全项 resolve 后显示签名或来源。
+
+### 修复
+
+- 未打开文件在编译器可用时改用与打开文件相同的官方编译器诊断，不再单独跑会误报 `Record` 的轻量规则。
+- 没有 dependencyMap 时，`location` 这类不带斜杠的本地模块名也会从 `oh_modules` 解析。`@ohos.*` / `@kit.*` / `@system.*` 仍走 SDK。
+- 从 HAR / ohpm 导入的 `@Component` 和 `@Builder` 会跟随 barrel 再导出，悬停和跳转能落到真实声明，包括 `.d.ets` 里的组件。
+- 悬停会跟随 barrel 再导出找到真实声明；没有可用信息时不再返回 MVP 占位文本。
+- `this.count` 这类本地字段或方法不再按 SDK 组件同名方法做 API 版本/权限检查。只有 `this.getUniqueId()` 这种框架方法调用才会对照组件声明。
+- `.json5` 的文档符号现在按对象键和数组项给出大纲，注释、尾逗号和单引号不影响结构面板。
+- 补上 `darwin-x64` 与 `linux-arm64` 的 `tree-sitter-arkts` 预编译二进制。npm 包现在覆盖 darwin-arm64、darwin-x64、linux-arm64、linux-x64、win32-x64；Intel Mac 与 ARM Linux（含官方 Command Line Tools）安装后可以直接加载解析器。
+- JSON5 配置解析改为保留字符串内容，URL、单引号和无引号键可以正常读取。`oh-package.json5` 诊断会跳过 `oh_modules` 和 `.hvigor` 里的副本。打开 `.json5` 时只跑配置诊断，不再按 ArkTS 源码检查。`hvigor-config.json5`、`oh-package-lock.json5` 这类文件也会做 JSON5 语法检查。
+- 依赖图缓存同时跟踪模块 `oh-package.json5` 和 lockfile 的修改时间。ohpm 子路径导入在省略 `.ets` 扩展名时也能解析。
+- `npm test` 现在包含 JSON5、DevEco 路径、依赖图、进度和大纲检查；`npm run test:sdk` 增加未打开文件的编译器诊断检查。
+- CI 在 `macos-15-intel` 和 `ubuntu-24.04-arm` 上实际加载 darwin-x64 与 linux-arm64 预编译并跑冒烟。
+
 ## [0.3.1] - 2026-12-15
 
 修复 0.3.0 发布后的安装、可复现性和长会话稳定性问题。

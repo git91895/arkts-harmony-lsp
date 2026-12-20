@@ -1,5 +1,5 @@
 import { existsSync, readFileSync } from "node:fs";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { TextDocument } from "vscode-languageserver-textdocument";
 import { CompletionItemKind } from "vscode-languageserver/node.js";
 import { findNodesByType, parseArkTS } from "./parser.js";
@@ -13,6 +13,8 @@ import { sdkEnumMembers } from "./sdk-resolver.js";
 import { membersFromFile, sdkTypeMembers } from "./sdk-type-members.js";
 import { listSdkComponentFiles, resolveSdkFile, sdkComponentDir } from "./sdk-resolver.js";
 import { diskCache, sdkStamp } from "./disk-cache.js";
+import { sdkImportFor } from "./sdk-imports.js";
+import { findExportedSymbol, resolveOhpmFile } from "./harmony-project.js";
 const arktsKeywords = [
     "import",
     "export",
@@ -449,8 +451,20 @@ function typeAnnotationName(node) {
 }
 
 function resolveTarget(uri, specifier, documents) {
-    if (!uri.startsWith("file://") || !specifier.startsWith(".")) {
+    if (!uri.startsWith("file://")) {
         return null;
+    }
+    if (!specifier.startsWith(".")) {
+        try {
+            const resolved = resolveOhpmFile(fileURLToPath(uri), specifier);
+            if (!resolved) {
+                return null;
+            }
+            const open = documents.find((document) => document.uri === pathToFileURL(resolved).toString());
+            return open ?? TextDocument.create(pathToFileURL(resolved).toString(), "arkts", 0, readFileSync(resolved, "utf8"));
+        } catch {
+            return null;
+        }
     }
     const wanted = targetUri(uri, specifier);
     for (const document of documents) {
@@ -673,4 +687,73 @@ function isWithinNode(position, node) {
         return false;
     }
     return true;
+}
+
+function declarationSnippet(file, name) {
+    const found = findExportedSymbol(file, name);
+    let source = "";
+    try {
+        source = readFileSync(found?.file ?? file, "utf8");
+    } catch {
+        return null;
+    }
+    const lines = source.split(/\r?\n/u);
+    if (found) {
+        const snippet = [];
+        for (let i = found.line; i < Math.min(lines.length, found.line + 8); i += 1) {
+            snippet.push(lines[i]);
+            if (lines[i].includes("{") || lines[i].includes(";") || (i > found.line && lines[i].trim() === "")) {
+                break;
+            }
+        }
+        return snippet.join("\n").trim().slice(0, 700);
+    }
+    const escaped = name.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+    const line = lines.find((candidate) => new RegExp(`\\b${escaped}\\b`, "u").test(candidate));
+    return line ? line.trim().slice(0, 700) : null;
+}
+
+export function resolveCompletionItem(item, documents = []) {
+    if (!item || item.documentation) {
+        return item;
+    }
+    const label = String(item.label ?? "");
+    const lines = [];
+    if (item.detail) {
+        lines.push(item.detail);
+    }
+    const uri = item.data?.uri;
+    const document = uri ? documents.find((candidate) => candidate.uri === uri) : null;
+    const local = (document ? [document] : documents)
+        .flatMap((candidate) => collectDocumentSymbols(candidate).map((symbol) => ({ candidate, symbol })))
+        .find((entry) => entry.symbol.name === label);
+    if (local) {
+        const lineText = local.candidate.getText({
+            start: { line: local.symbol.location.range.start.line, character: 0 },
+            end: { line: local.symbol.location.range.start.line + 1, character: 0 },
+        }).trim();
+        if (lineText) {
+            lines.push("```arkts\n" + lineText + "\n```");
+        }
+        lines.push(`Defined in \`${displayDocumentName(local.candidate.uri)}\``);
+    }
+    const sdk = label ? sdkImportFor(label) : null;
+    if (sdk) {
+        lines.push(`Exported by \`${sdk.specifier}\``);
+        const file = resolveSdkFile(sdk.specifier);
+        const snippet = file ? declarationSnippet(file, label) : null;
+        if (snippet) {
+            lines.push("```typescript\n" + snippet + "\n```");
+        }
+    }
+    if (lines.length === 0) {
+        return item;
+    }
+    return {
+        ...item,
+        documentation: {
+            kind: "markdown",
+            value: lines.join("\n\n"),
+        },
+    };
 }

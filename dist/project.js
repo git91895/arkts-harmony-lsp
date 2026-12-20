@@ -1,14 +1,17 @@
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, extname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { TextDocument } from "vscode-languageserver-textdocument";
 import { resolveOhpmFile } from "./harmony-project.js";
+import { parseJson5 } from "./json5.js";
 const projectRootMarkers = [
     "AppScope/app.json5",
     "hvigorfile.ts",
     "build-profile.json5",
     "oh-package.json5",
 ];
+// Source walks skip `.hvigor`; the dependency map under `.hvigor/dependencyMap`
+// is read separately by dependency-map.js and is not treated as project source.
 const ignoredDirectories = new Set([".git", "node_modules", "oh_modules", "dist", "build", ".hvigor", ".preview"]);
 const PROJECT_CACHE_TTL_MS = 30_000;
 const projectDocumentCache = new Map();
@@ -26,18 +29,47 @@ const builtinOhosApis = {
         exports: ["AbilityStageContext", "Configuration", "HapModuleInfo"],
     },
 };
-export function detectArkTSProjectRoot(filePath) {
-    let current = resolve(dirname(filePath));
-    while (true) {
-        if (projectRootMarkers.some((marker) => existsSync(join(current, marker)))) {
+function isHarmonyAppRoot(dir) {
+    if (existsSync(join(dir, "AppScope/app.json5"))) {
+        return true;
+    }
+    const profile = join(dir, "build-profile.json5");
+    if (!existsSync(profile)) {
+        return false;
+    }
+    try {
+        return Boolean(parseJson5(readFileSync(profile, "utf8"))?.app);
+    } catch {
+        return false;
+    }
+}
+function startDirectory(startPath) {
+    try {
+        return statSync(startPath).isDirectory() ? resolve(startPath) : resolve(dirname(startPath));
+    } catch {
+        return resolve(dirname(startPath));
+    }
+}
+export function findHarmonyProjectRoot(startPath) {
+    let current = startDirectory(startPath);
+    let nearestMarker = null;
+    for (let depth = 0; depth < 12; depth += 1) {
+        if (isHarmonyAppRoot(current)) {
             return current;
+        }
+        if (!nearestMarker && projectRootMarkers.some((marker) => existsSync(join(current, marker)))) {
+            nearestMarker = current;
         }
         const parent = dirname(current);
         if (parent === current) {
-            return null;
+            break;
         }
         current = parent;
     }
+    return nearestMarker;
+}
+export function detectArkTSProjectRoot(filePath) {
+    return findHarmonyProjectRoot(filePath);
 }
 export function isArkTSSourceFile(filePath) {
     const extension = extname(filePath).toLowerCase();
@@ -117,6 +149,34 @@ export function loadDocumentFromUri(uri, openDocuments) {
         return null;
     }
     return TextDocument.create(uri, languageIdForPath(filePath), 0, readFileSync(filePath, "utf8"));
+}
+export function resolveImportedDocument(fromUri, specifier, documents) {
+    if (specifier.startsWith(".")) {
+        return resolveRelativeModule(fromUri, specifier, documents);
+    }
+    if (!fromUri.startsWith("file://")) {
+        return null;
+    }
+    let fromFile;
+    try {
+        fromFile = fileURLToPath(fromUri);
+    } catch {
+        return null;
+    }
+    const resolved = resolveOhpmFile(fromFile, specifier);
+    if (!resolved) {
+        return null;
+    }
+    const uri = pathToFileURL(resolved).toString();
+    const open = documents.find((document) => document.uri === uri);
+    if (open) {
+        return open;
+    }
+    try {
+        return TextDocument.create(uri, languageIdForPath(resolved), 0, readFileSync(resolved, "utf8"));
+    } catch {
+        return null;
+    }
 }
 export function resolveRelativeModule(fromUri, specifier, documents) {
     if (!fromUri.startsWith("file://") || !specifier.startsWith(".")) {

@@ -95,6 +95,33 @@ function componentTags(name) {
     return componentIndex.get(name) ?? null;
 }
 
+function isCallee(node) {
+    const parent = node.parent;
+    return parent?.type === "call_expression" && parent.children[0] === node;
+}
+
+function enclosingMemberNames(node) {
+    let current = node.parent;
+    while (current && current.type !== "struct_declaration" && current.type !== "class_declaration") {
+        current = current.parent;
+    }
+    const names = new Set();
+    const body = current?.children.find((child) => child.type === "class_body");
+    if (!body) {
+        return names;
+    }
+    for (const child of body.children) {
+        if (child.type !== "method_definition" && child.type !== "public_field_definition") {
+            continue;
+        }
+        const nameNode = child.children.find((item) => item.type === "property_identifier");
+        if (nameNode) {
+            names.add(nameNode.text);
+        }
+    }
+    return names;
+}
+
 function moduleFile(specifier) {
     try {
         return resolveSdkFile(specifier);
@@ -220,15 +247,20 @@ export function collectApiVersionDiagnostics(document, maxProblems = 20) {
                 const field = object.children[1].text;
                 reportMember(property, `'this.${field}.${property.text}'`, typeNameOf(field), property.text);
             } else if (object?.type === "this" && property?.type === "property_identifier") {
-                const tags = componentTags(property.text);
-                if (tags) {
-                    if (tags.since && tags.since > compatible) {
-                        push(property, `'this.${property.text}' requires API ${tags.since}, but compatibleSdkVersion is ${compatible}.`, DiagnosticSeverity.Warning);
-                    }
-                    if (permissions) {
-                        const missing = tags.permissions.filter((permission) => !permissions.has(permission));
-                        if (missing.length > 0) {
-                            push(property, `'this.${property.text}' requires permission '${missing[0]}', which is not declared in module.json5.`, DiagnosticSeverity.Warning);
+                // Framework APIs such as `this.getUniqueId()` are calls on the
+                // component. A field or local method with the same name as an
+                // SDK attribute (`this.count`) must not inherit that `@since`.
+                if (isCallee(node) && !enclosingMemberNames(node).has(property.text)) {
+                    const tags = componentTags(property.text);
+                    if (tags) {
+                        if (tags.since && tags.since > compatible) {
+                            push(property, `'this.${property.text}' requires API ${tags.since}, but compatibleSdkVersion is ${compatible}.`, DiagnosticSeverity.Warning);
+                        }
+                        if (permissions) {
+                            const missing = tags.permissions.filter((permission) => !permissions.has(permission));
+                            if (missing.length > 0) {
+                                push(property, `'this.${property.text}' requires permission '${missing[0]}', which is not declared in module.json5.`, DiagnosticSeverity.Warning);
+                            }
                         }
                     }
                 }

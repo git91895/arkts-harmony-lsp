@@ -32,15 +32,15 @@ writeFileSync(join(pages, "B.ets"), "export const value = 1;\n");
 mkdirSync(join(root, "entry/build"), { recursive: true });
 writeFileSync(join(root, "entry/build/generated.ets"), "export const generated = 1;\n");
 
-assert.equal(findProjectRoot(join(pages, "A.ets")), join(root, "entry"));
+assert.equal(findProjectRoot(join(pages, "A.ets")), root);
 const files = listProjectSources(root);
 assert.ok(files.some((file) => file.endsWith("A.ets")));
 assert.ok(!files.some((file) => file.includes("/build/")));
 
-const diagnostics = collectProjectFileDiagnostics(join(pages, "A.ets"));
+const diagnostics = await collectProjectFileDiagnostics(join(pages, "A.ets"), 100, { compilerDiagnostics: false });
 assert.ok(diagnostics.some((diagnostic) => String(diagnostic.message).includes("Unused import 'Unused'")));
 
-assert.deepEqual(collectProjectFileDiagnostics(join(pages, "B.ets")), []);
+assert.deepEqual(await collectProjectFileDiagnostics(join(pages, "B.ets"), 100, { compilerDiagnostics: false }), []);
 
 const routerPage = `@Entry
 @Component
@@ -53,7 +53,7 @@ struct C {
 }
 `;
 writeFileSync(join(pages, "C.ets"), routerPage);
-const routerDiagnostics = collectProjectFileDiagnostics(join(pages, "C.ets")).map((item) => item.message);
+const routerDiagnostics = (await collectProjectFileDiagnostics(join(pages, "C.ets"), 100, { compilerDiagnostics: false })).map((item) => item.message);
 assert.ok(routerDiagnostics.some((message) => message.includes("pages/Missing")), `route diagnostics: ${routerDiagnostics.join(" | ")}`);
 
 const graphRoot = mkdtempSync(join(tmpdir(), "arkts-deps-"));

@@ -1,6 +1,7 @@
 import { CompletionItemKind, SymbolKind, } from "vscode-languageserver/node.js";
 import { findNodesByType, getDecoratorNames, getStructDeclarations, getTopLevelDeclarations, parseArkTS } from "./parser.js";
 import { getEnclosingTypeContextAtPosition, getWordAtPosition, isPositionWithinRange, matchArktsTypeDeclaration } from "./text.js";
+import { parseJson5Tree } from "./json5.js";
 export function collectDocumentSymbols(document) {
     const parserDeclarations = extractTopLevelDeclarationsFromParser(document);
     if (parserDeclarations.length > 0) {
@@ -430,63 +431,164 @@ function dedupeTypeMembers(members) {
  * Collect hierarchical document symbols where struct members are nested
  * as children under their parent struct.
  */
+function hierarchicalMemberSymbols(node) {
+    const children = [];
+    const body = node.children.find((child) => child.type === "class_body" || child.type === "interface_body" || child.type === "enum_body" || child.type === "object_type");
+    if (!body) {
+        return children;
+    }
+    for (const child of body.children) {
+        if (child.type === "method_definition" || child.type === "method_signature") {
+            const nameNode = child.children.find((c) => c.type === "property_identifier");
+            if (nameNode) {
+                const decorators = getDecoratorNames(child);
+                children.push({
+                    name: nameNode.text,
+                    detail: decorators.length > 0 ? decorators.join(", ") : "method",
+                    kind: SymbolKind.Method,
+                    range: { start: child.startPosition, end: child.endPosition },
+                    selectionRange: {
+                        start: child.startPosition,
+                        end: { line: child.startPosition.line, character: child.startPosition.character + nameNode.text.length },
+                    },
+                });
+            }
+        }
+        if (child.type === "public_field_definition" || child.type === "property_signature") {
+            const nameNode = child.children.find((c) => c.type === "property_identifier");
+            if (nameNode) {
+                const decorators = getDecoratorNames(child);
+                children.push({
+                    name: nameNode.text,
+                    detail: decorators.length > 0 ? decorators.join(", ") : "field",
+                    kind: SymbolKind.Property,
+                    range: { start: child.startPosition, end: child.endPosition },
+                    selectionRange: {
+                        start: child.startPosition,
+                        end: { line: child.startPosition.line, character: child.startPosition.character + nameNode.text.length },
+                    },
+                });
+            }
+        }
+        if (child.type === "property_identifier" || child.type === "enum_assignment") {
+            const nameNode = child.type === "property_identifier"
+                ? child
+                : child.children.find((c) => c.type === "property_identifier") ?? child;
+            children.push({
+                name: nameNode.text,
+                detail: "enum member",
+                kind: SymbolKind.EnumMember,
+                range: { start: child.startPosition, end: child.endPosition },
+                selectionRange: {
+                    start: nameNode.startPosition,
+                    end: nameNode.endPosition,
+                },
+            });
+        }
+    }
+    return children;
+}
+
+function hierarchicalTypeSymbol(node, kind) {
+    const name = findParserChildText(node, "type_identifier") ?? findParserChildText(node, "identifier") ?? "";
+    if (!name) {
+        return null;
+    }
+    return {
+        name,
+        detail: getDecoratorNames(node).join(", "),
+        kind,
+        range: { start: node.startPosition, end: node.endPosition },
+        selectionRange: {
+            start: { line: node.startPosition.line, character: 0 },
+            end: { line: node.startPosition.line, character: name.length },
+        },
+        children: hierarchicalMemberSymbols(node),
+    };
+}
+
 export function collectHierarchicalDocumentSymbols(document) {
+    if (document.uri.endsWith(".json5")) {
+        return collectJson5DocumentSymbols(document);
+    }
     const tree = parseArkTS(document);
     if (!tree) {
         return [];
     }
-    const structs = getStructDeclarations(tree);
     const result = [];
-    for (const struct of structs) {
-        const classBody = struct.node.children.find((c) => c.type === "class_body");
-        const children = [];
-        if (classBody) {
-            for (const child of classBody.children) {
-                if (child.type === "method_definition") {
-                    const nameNode = child.children.find((c) => c.type === "property_identifier");
-                    if (nameNode) {
-                        const decorators = getDecoratorNames(child);
-                        children.push({
-                            name: nameNode.text,
-                            detail: decorators.length > 0 ? decorators.join(", ") : "method",
-                            kind: SymbolKind.Method,
-                            range: { start: child.startPosition, end: child.endPosition },
-                            selectionRange: {
-                                start: child.startPosition,
-                                end: { line: child.startPosition.line, character: child.startPosition.character + nameNode.text.length },
-                            },
-                        });
-                    }
-                }
-                if (child.type === "public_field_definition") {
-                    const nameNode = child.children.find((c) => c.type === "property_identifier");
-                    if (nameNode) {
-                        const decorators = getDecoratorNames(child);
-                        children.push({
-                            name: nameNode.text,
-                            detail: decorators.length > 0 ? decorators.join(", ") : "field",
-                            kind: SymbolKind.Property,
-                            range: { start: child.startPosition, end: child.endPosition },
-                            selectionRange: {
-                                start: child.startPosition,
-                                end: { line: child.startPosition.line, character: child.startPosition.character + nameNode.text.length },
-                            },
-                        });
-                    }
-                }
-            }
+    const seen = new Set();
+    const pushType = (node, kind) => {
+        if (!isParserTopLevelNode(node)) {
+            return;
         }
-        result.push({
-            name: struct.name,
-            detail: struct.decorators.join(", "),
-            kind: SymbolKind.Struct,
-            range: { start: struct.node.startPosition, end: struct.node.endPosition },
-            selectionRange: {
-                start: { line: struct.line, character: 0 },
-                end: { line: struct.line, character: struct.name.length },
-            },
-            children,
-        });
+        const symbol = hierarchicalTypeSymbol(node, kind);
+        if (!symbol) {
+            return;
+        }
+        const key = `${symbol.kind}:${symbol.name}:${symbol.range.start.line}`;
+        if (seen.has(key)) {
+            return;
+        }
+        seen.add(key);
+        result.push(symbol);
+    };
+    for (const struct of getStructDeclarations(tree)) {
+        pushType(struct.node, SymbolKind.Struct);
     }
-    return result;
+    for (const node of findNodesByType(tree, "class_declaration")) {
+        pushType(node, SymbolKind.Class);
+    }
+    for (const node of findNodesByType(tree, "interface_declaration")) {
+        pushType(node, SymbolKind.Interface);
+    }
+    for (const node of findNodesByType(tree, "enum_declaration")) {
+        pushType(node, SymbolKind.Enum);
+    }
+    return result.sort((left, right) => left.range.start.line - right.range.start.line);
+}
+
+function json5Range(document, start, end) {
+    return { start: document.positionAt(start), end: document.positionAt(Math.max(start, end)) };
+}
+
+function json5Kind(node) {
+    if (node.type === "object") {
+        return SymbolKind.Object;
+    }
+    if (node.type === "array") {
+        return SymbolKind.Array;
+    }
+    return SymbolKind.Property;
+}
+
+function json5Children(document, node) {
+    if (node.type === "object") {
+        return node.properties.map((property) => ({
+            name: property.key,
+            detail: property.value.type,
+            kind: json5Kind(property.value),
+            range: json5Range(document, property.keyStart, property.value.end),
+            selectionRange: json5Range(document, property.keyStart, property.keyEnd),
+            children: json5Children(document, property.value),
+        }));
+    }
+    if (node.type === "array") {
+        return node.items.map((item, index) => ({
+            name: `[${index}]`,
+            detail: item.type,
+            kind: json5Kind(item),
+            range: json5Range(document, item.start, item.end),
+            selectionRange: json5Range(document, item.start, item.end),
+            children: json5Children(document, item),
+        }));
+    }
+    return [];
+}
+
+function collectJson5DocumentSymbols(document) {
+    try {
+        return json5Children(document, parseJson5Tree(document.getText()));
+    } catch {
+        return [];
+    }
 }

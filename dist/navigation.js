@@ -4,6 +4,7 @@ import { collectAllTypeMemberSymbols, collectDocumentSymbols, collectExportedSym
 import { collectImportContexts, collectImportBindings, collectWordLocations, getImportBindingAtPosition, getWordAtPosition, isPositionWithinRange, locationKey, } from "./text.js";
 import { lookupImportedComponent, resolveImportedComponents } from "./component-resolver.js";
 import { lookupImportedBuilder, resolveImportedBuilders } from "./builder-resolver.js";
+import { loadDocumentFromUri } from "./project.js";
 export function findDefinitions({ document, symbols, documents }, position) {
     const member = findDocumentMemberSymbolAtPosition(document, position);
     if (member) {
@@ -34,20 +35,23 @@ export function findDefinitions({ document, symbols, documents }, position) {
         const importedComponents = resolveImportedComponents(document, documents);
         const imported = lookupImportedComponent(word, importedComponents);
         if (imported) {
-            const targetDoc = documents.find((d) => d.uri === imported.targetUri);
+            const targetDoc = documents.find((d) => d.uri === imported.targetUri)
+                ?? loadDocumentFromUri(imported.targetUri, documents);
             if (targetDoc) {
                 // Find the struct declaration location in the target document
                 const targetSymbol = collectDocumentSymbols(targetDoc).find((s) => s.name === imported.structName);
                 if (targetSymbol) {
                     return [targetSymbol.location];
                 }
+                return [{ uri: imported.targetUri, range: { start: { line: imported.targetLine, character: 0 }, end: { line: imported.targetLine, character: 0 } } }];
             }
         }
         // Check if the word is an imported @Builder function — resolve to its definition file
         const importedBuilders = resolveImportedBuilders(document, documents);
         const importedBuilder = lookupImportedBuilder(word, importedBuilders);
         if (importedBuilder) {
-            const targetDoc = documents.find((d) => d.uri === importedBuilder.targetUri);
+            const targetDoc = documents.find((d) => d.uri === importedBuilder.targetUri)
+                ?? loadDocumentFromUri(importedBuilder.targetUri, documents);
             if (targetDoc) {
                 const targetSymbol = collectDocumentSymbols(targetDoc).find((s) => s.name === importedBuilder.importedName);
                 if (targetSymbol) {
@@ -137,6 +141,32 @@ export function collectRelativeImportDocumentLinks(document, resolveImportTarget
         const target = resolveImportTarget(context.specifier);
         return target && !target.uri.endsWith(".d.ts") ? [{ range: context.range, target: target.uri }] : [];
     });
+}
+const renameKeywords = new Set([
+    "import", "export", "struct", "class", "interface", "enum", "type", "extends", "implements",
+    "function", "const", "let", "var", "if", "else", "for", "while", "return", "async", "await",
+]);
+export function prepareRename(document, position) {
+    const word = getWordAtPosition(document, position);
+    if (!word || !/^[A-Za-z_][A-Za-z0-9_]*$/u.test(word) || renameKeywords.has(word)) {
+        return null;
+    }
+    const line = document.getText({
+        start: { line: position.line, character: 0 },
+        end: { line: position.line + 1, character: 0 },
+    });
+    const safeCharacter = Math.min(position.character, line.length);
+    let start = safeCharacter;
+    while (start > 0 && /[A-Za-z0-9_]/u.test(line[start - 1] ?? "")) {
+        start -= 1;
+    }
+    return {
+        range: {
+            start: { line: position.line, character: start },
+            end: { line: position.line, character: start + word.length },
+        },
+        placeholder: word,
+    };
 }
 export function buildRenameEdit(documents, document, position, newName) {
     const member = findDocumentMemberSymbolAtPosition(document, position);

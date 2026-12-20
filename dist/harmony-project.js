@@ -1,22 +1,43 @@
 import { existsSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { listDependencyMapSpecifiers, resolveDependencyMapTarget } from "./dependency-map.js";
+import { parseJson5 } from "./json5.js";
+import { devEcoHomeCandidates } from "./deveco-paths.js";
 
 const SOURCE_EXTENSIONS = [".ets", ".ts", ".d.ets", ".d.ts"];
 
-export function resolveOhpmFile(fromFile, specifier) {
-    if (!fromFile || !specifier || specifier.startsWith(".") || !specifier.includes("/")) {
-        return null;
+function isSafePackageSpecifier(specifier) {
+    if (!specifier || specifier.startsWith(".") || specifier.startsWith("/")
+        || /^[A-Za-z]:/u.test(specifier) || specifier.includes("\0")) {
+        return false;
     }
     const segments = specifier.split(/[\\/]/u);
-    if (segments.some((segment) => segment === "" || segment === "." || segment === "..")
-        || specifier.startsWith("/") || /^[A-Za-z]:/u.test(specifier) || specifier.includes("\0")) {
-        return null;
+    return !segments.some((segment) => segment === "" || segment === "." || segment === "..");
+}
+
+function splitOhpmSpecifier(specifier) {
+    const parts = specifier.split("/");
+    if (specifier.startsWith("@")) {
+        if (parts.length < 2) {
+            return { packageName: specifier, subpath: "" };
+        }
+        return { packageName: `${parts[0]}/${parts[1]}`, subpath: parts.slice(2).join("/") };
     }
+    return { packageName: parts[0], subpath: parts.slice(1).join("/") };
+}
+
+function findOhModulesPackageDir(fromFile, packageName) {
     let dir = dirname(fromFile);
     for (let i = 0; i < 16; i += 1) {
-        const candidate = join(dir, "oh_modules", ...specifier.split("/"));
+        const candidate = join(dir, "oh_modules", ...packageName.split("/"));
         if (existsSync(candidate)) {
-            return packageEntry(candidate);
+            try {
+                if (statSync(candidate).isDirectory()) {
+                    return candidate;
+                }
+            } catch {
+                // Keep walking if the candidate disappeared.
+            }
         }
         const parent = dirname(dir);
         if (parent === dir) {
@@ -25,6 +46,86 @@ export function resolveOhpmFile(fromFile, specifier) {
         dir = parent;
     }
     return null;
+}
+
+function resolvePackageTarget(packageDir, subpath) {
+    if (!subpath) {
+        return packageEntry(packageDir);
+    }
+    let root = packageDir;
+    try {
+        if (!statSync(packageDir).isDirectory()) {
+            root = packageRootOf(packageDir) ?? dirname(packageDir);
+        }
+    } catch {
+        return null;
+    }
+    return resolveSource(root, subpath, root);
+}
+
+export function resolveOhpmPackage(fromFile, packageName) {
+    if (!fromFile || !packageName || packageName.startsWith("@ohos.") || packageName.startsWith("@kit.") || packageName.startsWith("@system.")) {
+        return null;
+    }
+    if (!isSafePackageSpecifier(packageName)) {
+        return null;
+    }
+    const mapped = resolveDependencyMapTarget(fromFile, packageName);
+    if (mapped) {
+        const entry = resolvePackageTarget(mapped, "");
+        if (entry) {
+            return entry;
+        }
+    }
+    const walked = findOhModulesPackageDir(fromFile, packageName);
+    return walked ? packageEntry(walked) : null;
+}
+
+function resolveHvigorPackage(packageName, subpath) {
+    const folders = {
+        "@ohos/hvigor": "hvigor",
+        "@ohos/hvigor-ohos-plugin": "hvigor-ohos-plugin",
+    };
+    const folder = folders[packageName];
+    if (!folder) {
+        return null;
+    }
+    for (const home of devEcoHomeCandidates()) {
+        const dir = join(home, "tools/hvigor", folder);
+        if (!existsSync(dir)) {
+            continue;
+        }
+        const entry = resolvePackageTarget(dir, subpath);
+        if (entry) {
+            return entry;
+        }
+    }
+    return null;
+}
+
+export function resolveOhpmFile(fromFile, specifier) {
+    if (!fromFile || !isSafePackageSpecifier(specifier)) {
+        return null;
+    }
+    const { packageName, subpath } = splitOhpmSpecifier(specifier);
+    const mapped = resolveDependencyMapTarget(fromFile, packageName);
+    if (mapped) {
+        const entry = resolvePackageTarget(mapped, subpath);
+        if (entry) {
+            return entry;
+        }
+    }
+    const hvigor = resolveHvigorPackage(packageName, subpath);
+    if (hvigor) {
+        return hvigor;
+    }
+    // `@ohos.*` / `@kit.*` / `@system.*` stay on the SDK resolver. Local HAR
+    // names such as `location` have no slash and still live under oh_modules.
+    if (packageName.startsWith("@ohos.") || packageName.startsWith("@kit.") || packageName.startsWith("@system.")) {
+        return null;
+    }
+    const walked = findOhModulesPackageDir(fromFile, packageName);
+    return walked ? resolvePackageTarget(walked, subpath) : null;
 }
 
 function packageEntry(dir) {
@@ -45,15 +146,37 @@ function packageEntry(dir) {
     catch {
         return null;
     }
-    let mainName = "index.ets";
     const manifest = join(resolved, "oh-package.json5");
+    let declaredMain = null;
+    let declaredTypes = null;
     if (existsSync(manifest)) {
-        const matched = readFileSync(manifest, "utf8").match(/"main"\s*:\s*"([^"]+)"/u);
-        if (matched) {
-            mainName = matched[1];
+        try {
+            const data = parseJson5(readFileSync(manifest, "utf8"));
+            declaredMain = typeof data?.main === "string" ? data.main : null;
+            declaredTypes = typeof data?.types === "string" && data.types ? data.types : null;
+        } catch {
+            declaredMain = null;
+            declaredTypes = null;
         }
     }
-    return resolveSource(resolved, mainName, resolved);
+    // An explicit main is authoritative: a rejected path must not fall through
+    // to Index.ets, otherwise a malicious package can hide a bad main.
+    if (declaredMain) {
+        return resolveSource(resolved, declaredMain, resolved);
+    }
+    if (declaredTypes) {
+        const typed = resolveSource(resolved, declaredTypes, resolved);
+        if (typed) {
+            return typed;
+        }
+    }
+    for (const candidate of ["Index.ets", "index.ets", "Index.d.ets", "index.d.ets", "Index.ts", "index.ts"]) {
+        const hit = resolveSource(resolved, candidate, resolved);
+        if (hit) {
+            return hit;
+        }
+    }
+    return resolveSource(resolved, ".", resolved);
 }
 
 function isInsideDirectory(baseDir, target) {
@@ -264,7 +387,7 @@ export function listOhpmSpecifiers(fromFile) {
     if (!fromFile) {
         return [];
     }
-    const specs = new Set();
+    const specs = new Set(listDependencyMapSpecifiers(fromFile));
     let dir = dirname(fromFile);
     for (let i = 0; i < 16; i += 1) {
         const modules = join(dir, "oh_modules");

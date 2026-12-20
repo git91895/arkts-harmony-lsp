@@ -2,7 +2,7 @@ import { DiagnosticSeverity } from "vscode-languageserver/node.js";
 import { findNodesByType, getBuildMethodComponentTree, getStructDeclarations, parseArkTS } from "./parser.js";
 import { getComponentProps } from "./component-props.js";
 import { resolveImportedComponents } from "./component-resolver.js";
-import { resolveRelativeModule } from "./project.js";
+import { resolveImportedDocument } from "./project.js";
 // ─── Built-in components (skip validation) ─────────────────────────────────
 const BUILTIN_COMPONENTS = new Set([
     "Text", "Row", "Column", "Button", "Image", "List", "ForEach",
@@ -16,7 +16,7 @@ const BUILTIN_COMPONENTS = new Set([
  * 1. Unknown prop: prop name not in component's props list → Warning
  * 2. Missing required prop: @Link/@Param without default, not passed → Hint
  */
-export function validateComponentCallProps(document, projectDocuments, diagnostics, maxProblems, resolveModule = resolveRelativeModule) {
+export function validateComponentCallProps(document, projectDocuments, diagnostics, maxProblems, resolveModule = resolveImportedDocument) {
     const tree = parseArkTS(document);
     if (!tree) {
         return;

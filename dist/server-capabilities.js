@@ -11,7 +11,7 @@ export function buildServerCapabilities() {
             resolveProvider: false,
         },
         renameProvider: {
-            prepareProvider: false,
+            prepareProvider: true,
         },
         documentSymbolProvider: true,
         workspaceSymbolProvider: true,
@@ -27,8 +27,8 @@ export function buildServerCapabilities() {
             full: true,
         },
         completionProvider: {
-            resolveProvider: false,
-            triggerCharacters: [".", "@", ":"],
+            resolveProvider: true,
+            triggerCharacters: [".", "@", ":", "$", "'", "\""],
         },
         signatureHelpProvider: {
             triggerCharacters: ["(", ","],

@@ -5,6 +5,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { DiagnosticSeverity } from "vscode-languageserver/node.js";
 import { sdkRoot } from "./sdk-resolver.js";
+import { devEcoHomeCandidates } from "./deveco-paths.js";
 
 // DevEco ships its Code Linter as a Node CLI (`plugins/codelinter/run/index.js`)
 // covering the @performance, @security and @typescript-eslint rule sets that the
@@ -15,11 +16,7 @@ const CLI_RELATIVE = "plugins/codelinter/run/index.js";
 const cache = new Map();
 
 function devEcoRoots() {
-    const roots = [];
-    const configured = process.env.DEVECO_HOME?.trim();
-    if (configured) {
-        roots.push(configured);
-    }
+    const roots = [...devEcoHomeCandidates()];
     // The SDK usually lives inside the DevEco installation: .../sdk/default.
     let current = sdkRoot();
     for (let depth = 0; current && depth < 4; depth += 1) {
@@ -29,16 +26,6 @@ function devEcoRoots() {
             break;
         }
         current = parent;
-    }
-    if (process.platform === "darwin") {
-        roots.push("/Applications/DevEco-Studio.app/Contents");
-    } else if (process.platform === "win32") {
-        for (const base of [process.env.ProgramFiles, process.env["ProgramFiles(x86)"], process.env.LOCALAPPDATA]) {
-            if (base) {
-                roots.push(join(base, "Huawei/DevEco Studio"));
-            }
-        }
-        roots.push(join(homedir(), "AppData/Local/Huawei/DevEco Studio"));
     }
     return roots.filter(Boolean);
 }

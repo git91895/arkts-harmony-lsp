@@ -1,7 +1,9 @@
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
-import { basename, dirname, join, relative } from "node:path";
+import { basename, dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { DiagnosticSeverity } from "vscode-languageserver/node.js";
+import { findDependencyMapFile, loadDependencyMap } from "./dependency-map.js";
+import { parseJson5 } from "./json5.js";
 
 // DevEco validates module.json5 / app.json5: the srcEntry files must exist, the
 // profile and resource references must resolve, and the app identity fields must
@@ -17,12 +19,9 @@ const EXTENSION_TYPES = new Set([
     "driver", "remoteNotification", "autoFill", "embeddedUI", "insightIntentUI", "appService",
 ]);
 
-function parseJson5(text) {
-    const stripped = text
-        .replace(/\/\*[\s\S]*?\*\//gu, (match) => match.replace(/[^\n]/gu, " "))
-        .replace(/\/\/[^\n]*/gu, (match) => match.replace(/[^\n]/gu, " "))
-        .replace(/,(\s*[}\]])/gu, "$1");
-    return JSON.parse(stripped);
+export function isGeneratedOrVendorConfig(filePath) {
+    const normalized = String(filePath ?? "").split(/[/\\]/u).join("/");
+    return normalized.includes("/oh_modules/") || normalized.includes("/.hvigor/");
 }
 
 function positionOf(text, value) {
@@ -166,7 +165,11 @@ export function collectProjectConfigDiagnostics(document, maxProblems = 50) {
     }
     const filePath = fileURLToPath(document.uri);
     const name = basename(filePath);
-    if (name !== "module.json5" && name !== "app.json5" && name !== "build-profile.json5") {
+    const knownConfig = name === "module.json5" || name === "app.json5" || name === "build-profile.json5" || name === "oh-package.json5";
+    if (!knownConfig && !filePath.endsWith(".json5")) {
+        return [];
+    }
+    if (isGeneratedOrVendorConfig(filePath)) {
         return [];
     }
     const text = document.getText();
@@ -183,8 +186,11 @@ export function collectProjectConfigDiagnostics(document, maxProblems = 50) {
             source: "arkts-lsp",
         }];
     }
+    if (!knownConfig) {
+        return [];
+    }
     const diagnostics = [];
-    const push = (value, message, severity) => {
+    const push = (value, message, severity, code = "config") => {
         if (diagnostics.length >= maxProblems) {
             return;
         }
@@ -192,7 +198,7 @@ export function collectProjectConfigDiagnostics(document, maxProblems = 50) {
             severity,
             range: positionOf(text, value),
             message,
-            code: "config",
+            code,
             source: "arkts-lsp",
         });
     };
@@ -200,10 +206,141 @@ export function collectProjectConfigDiagnostics(document, maxProblems = 50) {
         checkApp(config, filePath, push);
     } else if (name === "build-profile.json5") {
         checkBuildProfile(config, filePath, push);
+    } else if (name === "oh-package.json5") {
+        checkOhPackage(config, filePath, push);
     } else {
         checkModule(config, filePath, text, push);
     }
     return diagnostics;
+}
+
+function declaredDependencyGroups(config) {
+    const groups = [];
+    for (const key of ["dependencies", "devDependencies", "dynamicDependencies"]) {
+        if (config?.[key] && typeof config[key] === "object" && !Array.isArray(config[key])) {
+            groups.push(config[key]);
+        }
+    }
+    return groups;
+}
+
+function findOhModulesPackage(startDir, specifier) {
+    let dir = startDir;
+    for (let depth = 0; depth < 16; depth += 1) {
+        const candidate = join(dir, "oh_modules", ...specifier.split("/"));
+        if (existsSync(candidate)) {
+            return candidate;
+        }
+        const parent = dirname(dir);
+        if (parent === dir) {
+            break;
+        }
+        dir = parent;
+    }
+    return null;
+}
+
+function findLockfile(startDir) {
+    let dir = startDir;
+    for (let depth = 0; depth < 8; depth += 1) {
+        const candidate = join(dir, "oh-package-lock.json5");
+        if (existsSync(candidate)) {
+            try {
+                return { file: candidate, dir, data: parseJson5(readFileSync(candidate, "utf8")) };
+            } catch {
+                return { file: candidate, dir, data: null };
+            }
+        }
+        const parent = dirname(dir);
+        if (parent === dir) {
+            break;
+        }
+        dir = parent;
+    }
+    return null;
+}
+
+function lockHasPackage(lock, name) {
+    if (!lock?.data) {
+        return false;
+    }
+    const specifiers = lock.data.specifiers && typeof lock.data.specifiers === "object" ? lock.data.specifiers : {};
+    const packages = lock.data.packages && typeof lock.data.packages === "object" ? lock.data.packages : {};
+    for (const key of [...Object.keys(specifiers), ...Object.keys(packages)]) {
+        if (key === name || key.startsWith(`${name}@`)) {
+            return true;
+        }
+    }
+    for (const entry of Object.values(packages)) {
+        if (entry?.name === name) {
+            return true;
+        }
+    }
+    return false;
+}
+
+function moduleNamesFromProject(filePath) {
+    const names = new Set();
+    const mapFile = findDependencyMapFile(filePath);
+    const map = mapFile ? loadDependencyMap(filePath) : null;
+    for (const module of map?.modules ?? []) {
+        if (module?.name) {
+            names.add(module.name);
+        }
+    }
+    let dir = dirname(filePath);
+    for (let depth = 0; depth < 8; depth += 1) {
+        const profile = join(dir, "build-profile.json5");
+        if (existsSync(profile)) {
+            try {
+                const data = parseJson5(readFileSync(profile, "utf8"));
+                for (const module of data?.modules ?? []) {
+                    if (typeof module?.name === "string") {
+                        names.add(module.name);
+                    }
+                }
+            } catch {
+                // Ignore an unreadable build profile; module.json5 diagnostics cover that file.
+            }
+            break;
+        }
+        const parent = dirname(dir);
+        if (parent === dir) {
+            break;
+        }
+        dir = parent;
+    }
+    return names;
+}
+
+function checkOhPackage(config, filePath, push) {
+    const base = dirname(filePath);
+    const lock = findLockfile(base);
+    const moduleNames = moduleNamesFromProject(filePath);
+    for (const group of declaredDependencyGroups(config)) {
+        for (const [name, value] of Object.entries(group)) {
+            if (!name || typeof value !== "string") {
+                continue;
+            }
+            const declared = value.trim();
+            if (declared.startsWith("file:")) {
+                const target = resolve(base, declared.slice("file:".length));
+                if (!existsSync(target)) {
+                    push(declared, `Local dependency path not found: ${declared}`, DiagnosticSeverity.Error, "oh-package-file-missing");
+                }
+            } else if (declared.startsWith("@module:")) {
+                const moduleName = declared.slice("@module:".length).trim();
+                if (moduleName && moduleNames.size > 0 && !moduleNames.has(moduleName)) {
+                    push(declared, `Unknown @module dependency '${moduleName}'.`, DiagnosticSeverity.Error, "oh-package-unknown-module");
+                }
+            } else if (!findOhModulesPackage(base, name)) {
+                push(name, `Dependency '${name}' is declared but not installed under oh_modules.`, DiagnosticSeverity.Warning, "oh-package-not-installed");
+            }
+            if (lock?.data && !lockHasPackage(lock, name)) {
+                push(name, `Dependency '${name}' is declared in oh-package.json5 but missing from ${basename(lock.file)}.`, DiagnosticSeverity.Warning, "oh-package-lock-missing");
+            }
+        }
+    }
 }
 
 function checkBuildProfile(config, filePath, push) {

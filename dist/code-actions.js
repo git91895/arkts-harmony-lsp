@@ -8,7 +8,8 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { TextDocument } from "vscode-languageserver-textdocument";
 import { collectExportedSymbolLocations } from "./symbols.js";
 import { listProjectSources } from "./project-diagnostics.js";
-import { sdkImportFor } from "./sdk-imports.js";
+import { sdkImportsFor } from "./sdk-imports.js";
+import { listExportNames, listOhpmSpecifiers, resolveOhpmPackage } from "./harmony-project.js";
 
 function importStatementAt(document, position) {
     const lines = document.getText().split("\n");
@@ -122,6 +123,9 @@ export function buildSuggestionActions(document, diagnostics) {
     const actions = [];
     const edit = (range, newText) => ({ changes: { [document.uri]: [{ range, newText }] } });
     for (const diagnostic of diagnostics ?? []) {
+        if (diagnostic.code === "resource-not-found") {
+            continue;
+        }
         const suggestion = /Did you mean '([^']+)'\?/u.exec(diagnostic.message);
         if (suggestion) {
             actions.push({
@@ -278,12 +282,72 @@ function findExportCandidates(name, document, documents, projectRoot) {
         return { specifier, isDefault: false };
     });
     if (result.length === 0) {
-        const sdk = sdkImportFor(name);
-        if (sdk) {
-            result.push(sdk);
+        try {
+            const fromFile = fileURLToPath(document.uri);
+            for (const specifier of listOhpmSpecifiers(fromFile)) {
+                const target = resolveOhpmPackage(fromFile, specifier);
+                if (target && listExportNames(target).includes(name)) {
+                    result.push({ specifier, isDefault: false });
+                }
+            }
+        } catch {
+            // Non-file documents cannot resolve ohpm packages.
         }
     }
+    if (result.length === 0) {
+        result.push(...sdkImportsFor(name));
+    }
     return result;
+}
+
+const OH_PACKAGE_CODES = new Set([
+    "oh-package-not-installed",
+    "oh-package-file-missing",
+    "oh-package-lock-missing",
+    "oh-package-unknown-module",
+]);
+
+function removeOhPackageDependency(document, diagnostic) {
+    const lines = document.getText().split("\n");
+    const lineIndex = diagnostic.range?.start?.line ?? -1;
+    const line = lines[lineIndex];
+    if (line === undefined) {
+        return null;
+    }
+    const match = /^\s*(['"]?)([^'":]+)\1\s*:/u.exec(line);
+    if (!match) {
+        return null;
+    }
+    return {
+        name: match[2],
+        edit: {
+            range: {
+                start: { line: lineIndex, character: 0 },
+                end: { line: lineIndex, character: line.length },
+            },
+            newText: "",
+        },
+    };
+}
+
+export function buildOhPackageActions(document, diagnostics) {
+    const actions = [];
+    for (const diagnostic of diagnostics ?? []) {
+        if (!OH_PACKAGE_CODES.has(String(diagnostic.code))) {
+            continue;
+        }
+        const removed = removeOhPackageDependency(document, diagnostic);
+        if (!removed) {
+            continue;
+        }
+        actions.push({
+            title: `Remove dependency '${removed.name}'`,
+            kind: "quickfix",
+            diagnostics: [diagnostic],
+            edit: { changes: { [document.uri]: [removed.edit] } },
+        });
+    }
+    return actions;
 }
 
 export function buildMissingImportActions(document, diagnostics, options = {}) {

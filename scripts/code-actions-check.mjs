@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import { TextDocument } from "vscode-languageserver-textdocument";
-import { buildCreateMethodActions, buildMissingImportActions, buildOrganizeImportsAction, buildQuickFixActions, buildSuggestionActions, wrapInTryCatch } from "../dist/code-actions.js";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { buildCreateMethodActions, buildMissingImportActions, buildOhPackageActions, buildOrganizeImportsAction, buildQuickFixActions, buildSuggestionActions, wrapInTryCatch } from "../dist/code-actions.js";
 import { sdkImportFor } from "../dist/sdk-imports.js";
 
 let sequence = 0;
@@ -142,8 +146,43 @@ assert.ok(/^Import 'Helper' from '\.\/action-\d+'$/u.test(missingImportActions[0
 
 const sdkWindow = sdkImportFor("window");
 if (sdkWindow) {
-    assert.equal(sdkWindow.specifier, "@ohos.window");
-    assert.equal(sdkWindow.isDefault, true);
+    assert.ok(["@kit.ArkUI", "@ohos.window"].includes(sdkWindow.specifier), sdkWindow.specifier);
 }
+
+const kitAbility = sdkImportFor("UIAbility");
+if (kitAbility) {
+    assert.equal(kitAbility.specifier, "@kit.AbilityKit");
+}
+
+const ohpmRoot = mkdtempSync(join(tmpdir(), "arkts-ohpm-import-"));
+mkdirSync(join(ohpmRoot, "entry/src/main/ets"), { recursive: true });
+mkdirSync(join(ohpmRoot, "oh_modules/@bundle/lib"), { recursive: true });
+writeFileSync(join(ohpmRoot, "oh-package.json5"), "{}\n");
+writeFileSync(join(ohpmRoot, "oh_modules/@bundle/lib/oh-package.json5"), JSON.stringify({ name: "@bundle/lib", main: "index.ets" }));
+writeFileSync(join(ohpmRoot, "oh_modules/@bundle/lib/index.ets"), "export class BundleHelper {}\n");
+const ohpmUsagePath = join(ohpmRoot, "entry/src/main/ets/Index.ets");
+const ohpmUsage = TextDocument.create(pathToFileURL(ohpmUsagePath).href, "arkts", 1, "const helper = BundleHelper;\n");
+const ohpmActions = buildMissingImportActions(ohpmUsage, [{
+    code: "2304",
+    range: { start: { line: 0, character: 15 }, end: { line: 0, character: 27 } },
+    message: "Cannot find name 'BundleHelper'.",
+}]);
+assert.equal(ohpmActions[0]?.title, "Import 'BundleHelper' from '@bundle/lib'");
+
+const ohPackageText = `{
+  "name": "demo",
+  "dependencies": {
+    "ghost": "1.0.0"
+  }
+}
+`;
+const ohPackageDocument = TextDocument.create("file:///tmp/oh-package.json5", "json5", 1, ohPackageText);
+const ohPackageActions = buildOhPackageActions(ohPackageDocument, [{
+    code: "oh-package-not-installed",
+    range: { start: { line: 3, character: 5 }, end: { line: 3, character: 12 } },
+    message: "Dependency 'ghost' is declared but not installed under oh_modules.",
+}]);
+assert.equal(ohPackageActions[0].title, "Remove dependency 'ghost'");
+assert.equal(ohPackageActions[0].edit.changes[ohPackageDocument.uri][0].range.start.line, 3);
 
 console.log("code action checks passed");

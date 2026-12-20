@@ -154,6 +154,9 @@ void request("initialize", {
         finish(1, `initialize failed: ${JSON.stringify(response.error)}`);
         return;
     }
+    const capabilities = response.result?.capabilities ?? {};
+    assert.equal(capabilities.renameProvider?.prepareProvider, true);
+    assert.equal(capabilities.completionProvider?.resolveProvider, true);
     initialized = true;
     send({ jsonrpc: "2.0", method: "initialized", params: {} });
     send({
